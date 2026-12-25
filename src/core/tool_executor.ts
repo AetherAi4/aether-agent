@@ -8,7 +8,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readlinkSync, readdirSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readlinkSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import type { BigIntStats, Dirent } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -20,6 +20,7 @@ import { GitCommitGuard, SpawnGitRunner } from "./git_commit_guard.js";
 import { webFetch, webSearch } from "./web.js";
 import { ShellSession } from "./shell_session.js";
 import { WorkspaceOwnership } from "./workspace_ownership.js";
+import { readFileState, sameContent, type EditJournal, type FileState, type JournaledEdit, type JournaledTurn } from "./edit_journal.js";
 
 const MAX_OUTPUT = 8000;
 // CONTRACTS.md invariant 5: an unset test_cmd means "no ground truth to assert" —
@@ -104,6 +105,8 @@ export class ToolExecutor {
   private committer: GitCommitGuard | null = null;
   private ownership: WorkspaceOwnership | null = null;
   private terminalActive = false;
+  /** Set by a console that offers /undo. */
+  journal: EditJournal | null = null;
 
   /** Reserve local authority for an explicit interactive user terminal. */
   async beginUserTerminal(): Promise<() => void> {
@@ -795,11 +798,69 @@ export class ToolExecutor {
         throw new Error("conflict: file changed while patch was staged");
       }
       renameSync(staged, proposal.abs);
+      this.journalEdit(proposal.abs, { bytes: proposal.bytes, mode: proposal.mode & 0o777 }, proposal.content);
       return { output: `[patched ${proposal.path} · sha256 ${createHash("sha256").update(proposal.content).digest("hex")}]`, exitCode: 0 };
     } finally {
       if (fd !== undefined) closeSync(fd);
       if (existsSync(staged)) unlinkSync(staged);
     }
+  }
+
+  /** Create missing parent folders; returns the new ones, deepest first. */
+  private makeParents(abs: string): string[] {
+    const first = mkdirSync(dirname(abs), { recursive: true });
+    const created: string[] = [];
+    if (first) for (let dir = dirname(abs); dir.length >= first.length && dirname(dir) !== dir; dir = dirname(dir)) created.push(dir);
+    return created;
+  }
+
+  private journalEdit(abs: string, before: FileState | null, content: string, createdDirs: readonly string[] = []): void {
+    if (!this.journal) return;
+    this.journal.record({ path: relative(this.root, abs), abs, before,
+      after: { bytes: Buffer.from(content, "utf8"), mode: lstatSync(abs).mode & 0o777 }, createdDirs });
+  }
+
+  /** Put one journaled turn back (or forward again). A file that no longer holds
+   * what the turn left there is skipped, never overwritten. */
+  applyJournal(turn: JournaledTurn, direction: "undo" | "redo"): { applied: JournaledEdit[]; skipped: { path: string; reason: string }[] } | { busy: string } {
+    if (this.mode !== "coding") return { busy: "file edits are not available here" };
+    if (this.terminalActive) return { busy: "an interactive terminal is active" };
+    if (this.shellSession?.busy) return { busy: "a command is still running" };
+    this.armCommitGuard();
+    const ownership = this.ownership!.before();
+    const applied: JournaledEdit[] = [];
+    const skipped: { path: string; reason: string }[] = [];
+    try {
+      // Newest first when undoing, so a new folder is empty by the time it is removed.
+      for (const edit of direction === "undo" ? [...turn.edits].reverse() : turn.edits) {
+        const [from, to] = direction === "undo" ? [edit.after, edit.before] : [edit.before, edit.after];
+        try {
+          if (this.safe(edit.path) !== edit.abs || !sameContent(readFileState(edit.abs), from)) {
+            skipped.push({ path: edit.path, reason: "changed since" });
+            continue;
+          }
+          const createdDirs = to ? this.restoreFile(edit.abs, to) : [];
+          if (!to && from) {
+            unlinkSync(edit.abs);
+            // Only empty folders go; anything added since keeps its folder.
+            for (const dir of edit.createdDirs) { try { rmdirSync(dir); } catch { break; } }
+          }
+          applied.push(direction === "redo" && createdDirs.length ? { ...edit, createdDirs } : edit);
+        } catch (error) { skipped.push({ path: edit.path, reason: error instanceof Error ? error.message : String(error) }); }
+      }
+    } finally { this.ownership!.after(ownership, "model"); }
+    return { applied, skipped };
+  }
+
+  private restoreFile(abs: string, state: FileState): string[] {
+    const createdDirs = this.makeParents(abs);
+    const staged = resolve(dirname(abs), `.aether-undo-${randomUUID()}.tmp`);
+    try {
+      writeFileSync(staged, state.bytes, { flag: "wx", mode: 0o600 });
+      chmodSync(staged, state.mode);
+      renameSync(staged, abs);
+    } finally { if (existsSync(staged)) unlinkSync(staged); }
+    return createdDirs;
   }
 
   private replacementToken(abs: string, revision: string): string {
@@ -828,7 +889,7 @@ export class ToolExecutor {
     if (expected !== undefined && !existsSync(abs)) {
       throw new Error(`stale_revision: ${path}; replacement target no longer exists`);
     }
-    mkdirSync(dirname(abs), { recursive: true });
+    const createdDirs = this.makeParents(abs);
     this.safe(path);
     const staged = resolve(dirname(abs), `.aether-write-${randomUUID()}.tmp`);
     const noFollow = fsConstants.O_NOFOLLOW ?? 0;
@@ -844,6 +905,7 @@ export class ToolExecutor {
       if (expected === undefined) {
         this.safe(path);
         linkSync(staged, abs); // atomic create-only; EEXIST preserves a racing creator
+        this.journalEdit(abs, null, content, createdDirs);
         return { output: `[created ${path} · ${Buffer.byteLength(content)} bytes · revision new]`, exitCode: 0 };
       }
       // Validate the named file after staging, immediately before rename.
@@ -855,7 +917,9 @@ export class ToolExecutor {
       this.safe(path);
       const confirmed = this.replacementRevision(path, abs);
       if (confirmed.revision !== expected) throw new Error(`stale_revision: ${path}; read again before replacement`);
+      const prior = this.journal ? readFileState(abs) : null;
       renameSync(staged, abs);
+      if (prior) this.journalEdit(abs, prior, content);
       const newStat = statSync(abs, { bigint: true });
       const newDigest = createHash("sha256").update(content, "utf8").digest("hex");
       return { output: `[replaced ${path} · prior_revision ${expected} · new_revision ${fileRevision(newStat, newDigest)} · ${Buffer.byteLength(content)} bytes]`, exitCode: 0 };

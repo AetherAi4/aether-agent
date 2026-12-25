@@ -1,5 +1,5 @@
 <!-- GENERATED FILE: run `npm run docs:generate`; do not edit by hand. -->
-<!-- manifest-digest: sha256:a9070522b391db6746527f4afdf7a492491ba5607c1b309c1812be01a173c9ce -->
+<!-- manifest-digest: sha256:f5fe9de8684250c1740deaec6cfa20d56235261146e411c1979fbcb04ff7523a -->
 # Generated command reference
 
 This reference is generated from the validated, versioned command manifest. Availability is evaluated at runtime; a listed command may still require authentication, a hosted capability, or local tooling.
@@ -404,6 +404,12 @@ Permission: `local-write` · Availability: `runtime-dependent` · Telemetry: `sl
 show or change when tool calls ask first
 
 Permission: `local-write` · Availability: `runtime-dependent` · Telemetry: `slash.permissions`
+
+#### `/undo [redo]`
+
+put back the files the last local turn edited
+
+Permission: `local-write` · Availability: `runtime-dependent` · Telemetry: `slash.undo`
 
 #### `/new`
 
