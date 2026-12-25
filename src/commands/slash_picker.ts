@@ -45,8 +45,22 @@ export function refreshSlashPicker(
 ): SlashPickerState | null {
   if (!slashDraft(value)) return null;
   const matches = slashPickerMatches(value, entries);
-  return { ...state, selectedName: matches.some(entry => entry.name === state.selectedName)
-    ? state.selectedName : matches[0]?.name ?? null };
+  // A name typed out in full beats an earlier highlight (/goals edited to /goal).
+  const exact = matches.find(entry => namedInFull(entry, value));
+  return { ...state, selectedName: exact?.name ?? (matches.some(entry => entry.name === state.selectedName)
+    ? state.selectedName : matches[0]?.name ?? null) };
+}
+
+function namedInFull(entry: CommandManifestEntry, value: string): boolean {
+  const prefix = slashDraft(value)?.prefix;
+  return prefix !== undefined && [entry.name, ...entry.aliases].includes(prefix);
+}
+
+/** Enter runs a highlighted command the operator typed in full; otherwise it only completes. */
+export function slashPickerRuns(
+  state: SlashPickerState, value: string, entries: readonly CommandManifestEntry[] = COMMAND_MANIFEST,
+): boolean {
+  return slashPickerMatches(value, entries).some(entry => entry.name === state.selectedName && namedInFull(entry, value));
 }
 
 export function moveSlashPicker(
@@ -104,6 +118,6 @@ export function renderSlashPicker(
     const summaryBudget = Math.max(0, width - command.length - hint.length - capability.length - 3);
     return sliceVisible(`${command}${hint} · ${sliceVisible(entry.summary, summaryBudget)}${capability}`, width);
   });
-  if (capacity > 1) lines.push(sliceVisible(`  ${selected + 1}/${matches.length} · ↑↓/Tab choose · Enter insert · Esc restore`, width));
+  if (capacity > 1) lines.push(sliceVisible(`  ${selected + 1}/${matches.length} · ↑↓/Tab choose · Enter ${slashPickerRuns(state, value, entries) ? "run" : "insert"} · Esc restore`, width));
   return lines;
 }
