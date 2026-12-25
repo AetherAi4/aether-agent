@@ -9,6 +9,8 @@ export type Key =
   | { kind: "undo" }
   | { kind: "yank" }
   | { kind: "history-search" }
+  | { kind: "clipboard-paste" }
+  | { kind: "cycle-mode" }
   | { kind: "backspace" }
   | { kind: "interrupt" }
   | { kind: "eof" }
@@ -88,6 +90,10 @@ export function decodeKey(seq: string, lfSubmits = false): Key {
       return { kind: "yank" }; // ctrl-y
     case "\x12":
       return { kind: "history-search" }; // ctrl-r
+    case "\x16":
+      return { kind: "clipboard-paste" }; // ctrl-v
+    case "\x1b[Z":
+      return { kind: "cycle-mode" }; // shift-tab
     case "\x7f":
     case "\b":
       return { kind: "backspace" };

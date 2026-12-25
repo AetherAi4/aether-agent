@@ -14,9 +14,10 @@ const GLYPHS = [KAOMOJI.idle];
 const CLR = "\r\x1b[2K";
 
 /** One pulse frame, plain (styling happens at the write site). Pure. */
-export function thinkingFrame(tick: number, stalled: boolean): string {
+export function thinkingFrame(tick: number, stalled: boolean, detail = ""): string {
   const dots = "·".repeat((tick % 3) + 1).padEnd(3);
   const base = `${GLYPHS[tick % GLYPHS.length]} thinking${dots}`;
+  if (detail) return `${base} ${detail} · Ctrl+C cancels`;
   return stalled ? `${base} — still waiting · Ctrl+C cancels the turn` : base;
 }
 
@@ -29,6 +30,8 @@ export interface ThinkingPulseOptions {
   intervalMs?: number;
   /** Frameless time before the stall suffix appears (default 10s). */
   stallAfterMs?: number;
+  /** Live progress ("142 tokens · 14/s"); replaces the stall note when set. */
+  detail?: () => string;
   /** Called after every paint. In the REPL this re-syncs the caller's own
    *  input-line redraw (same tty row), since a keystroke typed ahead during
    *  the pulse window otherwise gets stomped by the next `\r`-repaint. */
@@ -41,6 +44,7 @@ export class ThinkingPulse {
   private readonly intervalMs: number;
   private readonly stallAfterMs: number;
   private readonly onPaint?: (frame: string) => void;
+  private readonly detail?: () => string;
   private timer: ReturnType<typeof setInterval> | null = null;
   private tick = 0;
   private shown = false;
@@ -52,6 +56,7 @@ export class ThinkingPulse {
     this.intervalMs = opts.intervalMs ?? 240;
     this.stallAfterMs = opts.stallAfterMs ?? 10_000;
     this.onPaint = opts.onPaint;
+    this.detail = opts.detail;
   }
 
   start(): void {
@@ -76,7 +81,7 @@ export class ThinkingPulse {
 
   private paint(): void {
     const stalled = Date.now() - this.startedAt >= this.stallAfterMs;
-    const frame = thinkingFrame(this.tick++, stalled);
+    const frame = thinkingFrame(this.tick++, stalled, this.detail?.() ?? "");
     this.write(CLR + frame);
     this.shown = true;
     this.onPaint?.(frame);

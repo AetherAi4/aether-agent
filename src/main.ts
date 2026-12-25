@@ -21,6 +21,7 @@ import { cmdRun } from "./commands/run.js";
 import { cmdCode } from "./commands/code.js";
 import { promptFileConflict, readPromptFile } from "./commands/prompt_file.js";
 import { errTheme } from "./ui/theme.js";
+import { promptToolApproval, promptYesNo } from "./ui/key_prompt.js";
 import { promptDenialFeedback } from "./ui/approval_feedback.js";
 // VERSION is imported ONCE from the generated version.js — main.ts must never
 // hardcode a duplicate version string that can drift from package.json.
@@ -168,19 +169,24 @@ export async function main(argv: string[]): Promise<number> {
   };
   // y/N confirmation for destructive prompts (e.g. switching model mid-session).
   // `--yes` short-circuits. Injected on the context so commands stay testable.
-  const confirm = (q: string): Promise<boolean> =>
-    flags.yes
-      ? Promise.resolve(true)
-      : new Promise((res) => {
-          const rl = createInterface({ input: process.stdin, output: process.stderr });
-          rl.question(q, (a) => {
-            rl.close();
-            res(/^y(es)?$/i.test(a.trim()));
-          });
-        });
+  // On a terminal it is one key and never owns stdin (see ui/key_prompt.ts);
+  // a readline here used to leave the chat composer dead after one answer.
+  const onInterrupt = (): void => { if (process.listenerCount("SIGINT") > 0) process.kill(process.pid, "SIGINT"); };
+  const confirm: AppContext["confirm"] = (q, signal, onArmed) => {
+    if (flags.yes) return Promise.resolve(true);
+    if (process.stdin.isTTY) return promptYesNo(q, { signal, onArmed, ...(onArmed ? {} : { onInterrupt }) });
+    return new Promise((res) => {
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      rl.question(q, (a) => {
+        rl.close();
+        res(/^y(es)?$/i.test(a.trim()));
+      });
+    });
+  };
   const ctx: AppContext = {
     cfg, api, tokens, driveStaffTokens: new FileTokenStore(".drive-staff-session"),
     flags, confirm, approvalFeedback: (signal) => promptDenialFeedback({ signal }),
+    approveTool: (prompt, signal, onArmed) => promptToolApproval(prompt, { signal, onArmed, ...(onArmed ? {} : { onInterrupt }) }),
   };
 
   const loginOpts: LoginOpts = {

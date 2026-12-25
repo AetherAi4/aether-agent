@@ -3,6 +3,8 @@
 import type { AetherConfig } from "../types.js";
 import type { ApiClient } from "./transport.js";
 import type { TokenStore } from "./auth.js";
+import type { ApprovalSession } from "./approval_policy.js";
+import type { ToolApprovalChoice, ToolApprovalPrompt } from "./tool_approval.js";
 
 export interface GlobalFlags {
   /** Forced model id (--model). */
@@ -50,7 +52,11 @@ export interface AppContext {
   flags: GlobalFlags;
   /** Ask the user a yes/no question (readline y/N; `--yes` short-circuits).
    * Injected so slash-command confirmations are testable. */
-  confirm: (q: string) => Promise<boolean>;
+  confirm: (q: string, signal?: AbortSignal, onArmed?: () => void) => Promise<boolean>;
+  /** Ask about one model tool call, with "always allow" choices. */
+  approveTool?: (prompt: ToolApprovalPrompt, signal?: AbortSignal, onArmed?: () => void) => Promise<ToolApprovalChoice>;
+  /** Operator-granted approval rules and mode for this session. */
+  approvals?: ApprovalSession;
   /** One declined tool call's optional instruction; a separate input lease. */
   approvalFeedback?: (signal?: AbortSignal) => Promise<string | null>;
 }

@@ -1,5 +1,7 @@
 import { ShellSession, type ShellCommandEvent } from "../core/shell_session.js";
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { sep } from "node:path";
 import { ToolExecutor } from "../core/tool_executor.js";
 import { TerminalPty } from "../core/terminal_pty.js";
 import { BoundedOutput } from "../core/bounded_output.js";
@@ -82,6 +84,13 @@ export function classifyConsoleInput(raw: string): ConsoleInput {
     return command ? { kind: "shell", command } : { kind: "error", message: "usage: !<command> (escape a literal ! with \\!)" };
   }
   return { kind: "chat", text };
+}
+
+/** Home as ~, and only the last two folders of a deep path. */
+export function shortPath(path: string, home = homedir()): string {
+  const short = home && (path === home || path.startsWith(home + sep)) ? "~" + path.slice(home.length) : path;
+  const parts = short.split(sep);
+  return short.length > 32 && parts.length > 3 ? ["…", ...parts.slice(-2)].join(sep) : short;
 }
 
 /** Local shell presentation is shared by raw TTY and line-mode routing. */
@@ -180,6 +189,8 @@ export class ConsoleShell {
   private event(event: ShellCommandEvent): void {
     if (event.origin === "user" && event.state === "running") this.activeUserEvent = event;
     if (this.json) this.write(JSON.stringify({ type: "shell_command", ...event }) + "\n");
+    // On a terminal the turn already shows a model command and its result.
+    else if (event.origin === "model" && process.stdout.isTTY && process.env["AETHER_NO_ANIM"] !== "1") return;
     else this.write(event.state === "running" ? `[shell ${event.origin} | profile ${event.profile ?? this.profile} | cwd ${sanitizeServerText(event.cwd)} | session ${event.sessionId} | command ${event.commandId} | running] !${sanitizeServerText(event.command)}\n` : `[shell ${event.origin} | profile ${event.profile ?? this.profile} | ${event.state} | exit ${event.exitCode} | session ${event.sessionId} | command ${event.commandId} | cwd ${sanitizeServerText(event.cwd)}]\n`);
   }
   async run(input: string | Extract<ConsoleInput, { kind: "shell" | "reset-shell" }>, signal?: AbortSignal): Promise<"completed" | "aborted" | "failed"> {
@@ -366,6 +377,6 @@ export class ConsoleShell {
   }
   /** Command whose preview is staged for review, if any. */
   stagedCommandId(): string | null { return this.staged?.capture.commandId ?? null; }
-  prompt(): string { return `[${this.profile} ${sanitizeServerText(this.session.cwd)}${this.session.state === "lost" ? "; shell lost" : ""}] `; }
+  prompt(): string { return `[${this.profile} ${shortPath(sanitizeServerText(this.session.cwd))}${this.session.state === "lost" ? "; shell lost" : ""}] `; }
   close(): void { this.latest = null; this.staged = null; this.terminal?.stop(); this.session.close(); }
 }

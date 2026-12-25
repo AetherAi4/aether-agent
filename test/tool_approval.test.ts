@@ -33,7 +33,7 @@ test("full long and multiline shell commands are reviewable with origin and cwd"
   assert.equal(prepared.ok, true);
   if (!prepared.ok) return;
   const review = formatToolApprovalReview("run_shell", prepared.args, "/actual/cwd", "/file/root");
-  assert.match(review, /Model-requested tool approval/);
+  assert.match(review, /Model-requested run_shell/);
   assert.match(review, /Shell cwd: \/actual\/cwd/);
   assert.match(review, /File root: \/file\/root/);
   assert.ok(review.includes(longCommand));
@@ -62,7 +62,6 @@ test("patch approval prompt contains the exact affected diff", () => {
   const review = formatToolApprovalReview("patch_file", prepared.args, "/cwd", "/root", preview);
   assert.match(review, /Affected diff/);
   assert.ok(review.includes('- "before"\n+ "after"'));
-  assert.ok(review.indexOf("Affected diff") < review.indexOf("Run this exact tool call"));
 });
 
 test("shared gate shows the whole command and denial does not execute", async () => {

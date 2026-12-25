@@ -72,6 +72,16 @@ export function redactHomeDir(text: string, home: string = homedir()): string {
   return out;
 }
 
+/** Every secret detector without the length cap or path scrubbing, for text the
+ * same user reads back in the same place (a saved chat). */
+export function redactSecrets(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  return redactEnvValues(redactSecretHexPairs(redactUserinfoUrls(redactJwt(text)))
+    .replace(BEARER_PATTERN, "$1[REDACTED]")
+    .replace(/((?:token|secret|password|api[_-]?key|authorization)["']?\s*[:=]\s*["']?)[^\s,;"'()]{8,}/gi, "$1[REDACTED]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
+    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*-----|$)/g, "[REDACTED KEY]"), env);
+}
+
 /** Full pass for exported artifacts: every detector plus path/env scrubbing. */
 export function redactForBundle(text: string, env: NodeJS.ProcessEnv = process.env): string {
   let out = text;
