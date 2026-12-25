@@ -25,13 +25,13 @@ aether                                  # no args = interactive REPL
 
 <!-- SLASH-COMMANDS:START -->
 `help`, `auth`, `models`, `model`, `switch`, `agent`, `agents`, `tier`, `effort`, `audit`, `doctor`, `settings`,
-`voice`, `preview`, `permissions`, `new`, `resume`, `clear`, `exit`, `mcp`, `autonomous-execution`, `subagent-driven-execution`, `self-review`, `recon`,
-`skill`, `plan`, `research`, `project-review`, `code-review`, `writing-skills`, `writing-plans`, `shell-profile`, `shell-result`, `shell-reset`, `terminal`, `terminal-attach`,
-`terminal-stop`, `terminal-status`, `queue`, `steer`, `btw`, `pin`, `drop`, `context`, `snapshot`, `limit`, `audit-receipt`, `rollback`,
-`logs-view`, `goal`, `goals`, `memory`, `workflow`, `workflow-templates`, `workflow-template`, `vault`, `vault-context`, `vault-search`, `vault-recent`, `vault-project`,
-`vault-tag`, `vault-tree`, `delegate`, `tree`, `broadcast`, `gather`, `scaffold`, `port`, `test-drive`, `bench`, `purge`, `stage-diff`,
-`review`, `ship`, `revert`, `photogen`, `frame`, `re-frame`, `videogen`, `sequence`, `animate`, `re-cut`, `output`, `storyboard`,
-`add`, `hud`, `agent-create`, `browser`, `ats`
+`voice`, `preview`, `permissions`, `undo`, `new`, `resume`, `clear`, `exit`, `mcp`, `autonomous-execution`, `subagent-driven-execution`, `self-review`,
+`recon`, `skill`, `plan`, `research`, `project-review`, `code-review`, `writing-skills`, `writing-plans`, `shell-profile`, `shell-result`, `shell-reset`, `terminal`,
+`terminal-attach`, `terminal-stop`, `terminal-status`, `queue`, `steer`, `btw`, `pin`, `drop`, `context`, `snapshot`, `limit`, `audit-receipt`,
+`rollback`, `logs-view`, `goal`, `goals`, `memory`, `workflow`, `workflow-templates`, `workflow-template`, `vault`, `vault-context`, `vault-search`, `vault-recent`,
+`vault-project`, `vault-tag`, `vault-tree`, `delegate`, `tree`, `broadcast`, `gather`, `scaffold`, `port`, `test-drive`, `bench`, `purge`,
+`stage-diff`, `review`, `ship`, `revert`, `photogen`, `frame`, `re-frame`, `videogen`, `sequence`, `animate`, `re-cut`, `output`,
+`storyboard`, `add`, `hud`, `agent-create`, `browser`, `ats`
 <!-- SLASH-COMMANDS:END -->
 
 ## Runtime capability requirements
@@ -624,6 +624,7 @@ mirrors the live registry in `src/commands/slash_registry.ts`.
 | `/audit [n]` | Recent chain-of-custody receipts. |
 | `/doctor [deep]` | Run ordered diagnostics; `deep` adds bounded checks. |
 | `/clear` | Clear the screen. The chat is kept. |
+| `/undo [redo]` | Put back the files the last local turn edited. Repeat to go further; `redo` reverses it. |
 | `/new` | Start a new local chat. The old one stays under `/resume list`. |
 | `/resume [list\|<id>]` | Continue the last local chat here, or list and pick one. |
 | `/permissions [ask\|edits\|auto\|reset]` | Show or change what runs without asking. Shift+Tab cycles the mode. |

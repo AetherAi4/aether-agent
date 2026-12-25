@@ -412,6 +412,7 @@ export async function handleSlash(
     case "permissions":
     case "new":
     case "resume":
+    case "undo":
     case "shell-result":
     case "queue":
     case "steer":

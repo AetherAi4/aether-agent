@@ -3573,6 +3573,46 @@ export const COMMAND_MANIFEST_SOURCE: readonly CommandManifestEntry[] = [
     }
   },
   {
+    "key": "slash:undo",
+    "surface": "slash",
+    "name": "undo",
+    "aliases": [],
+    "compatibilityAliases": [],
+    "deprecatedAliases": [],
+    "args": "[redo]",
+    "summary": "put back the files the last local turn edited",
+    "detailedHelp": "/undo [redo]\nput back the files the last local turn edited",
+    "section": "Session",
+    "hidden": false,
+    "permissionClass": "local-write",
+    "availability": {
+      "state": "runtime-dependent",
+      "capabilityRequirements": []
+    },
+    "telemetryName": "slash.undo",
+    "acceptedGlobalFlags": [],
+    "ownedFlags": {},
+    "handler": {
+      "id": "handler:slash:undo",
+      "kind": "host",
+      "module": "src/commands/slash.ts",
+      "symbol": "handleSlash"
+    },
+    "docs": {
+      "kind": "manifest",
+      "module": "src/commands/command_manifest_data.ts",
+      "symbol": "COMMAND_MANIFEST_SOURCE",
+      "target": "undo",
+      "usage": "/undo [redo]",
+      "visible": true,
+      "disposition": "generated"
+    },
+    "release": {
+      "disposition": "new",
+      "note": "Reverts file edits made by the last local turn; commands are not reversed."
+    }
+  },
+  {
     "key": "slash:new",
     "surface": "slash",
     "name": "new",

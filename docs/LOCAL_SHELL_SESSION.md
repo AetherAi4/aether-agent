@@ -107,6 +107,17 @@ shows them, and `/new` starts over. `AETHER_NO_HISTORY=1` turns saving off.
 Ctrl+V reads the desktop clipboard through `wl-paste`, `xclip`, `xsel`, `pbpaste`,
 PowerShell or the tmux buffer. The terminal's own paste shortcut always works.
 
+## Undo
+
+`/undo` puts back the files the last local turn created or edited with the file
+tools. Repeat it to go back further, and `/undo redo` reverses it. It needs no git
+and leaves your own earlier uncommitted changes in place. The model is told.
+
+- A file that changed after the turn is left alone and named.
+- Commands are not reversed. If a command rewrote a file the turn had already
+  edited, such as a formatter, that file is still put back.
+- It covers the last 20 turns of this console session. Closing the console ends it.
+
 ## Queued input
 
 Anything submitted while a turn, shell command or slash command is running

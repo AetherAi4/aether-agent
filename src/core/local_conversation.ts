@@ -115,6 +115,7 @@ export class LocalConversation {
   private messages: ChatMessage[] = [];
   private sequence = 0;
   private file: string | null = null;
+  private model = "";
 
   constructor(private readonly dir: string | null) {}
 
@@ -144,7 +145,16 @@ export class LocalConversation {
       ...(message.tool_call_id ? { tool_call_id: prefix + message.tool_call_id } : {}),
       ...(message.tool_calls ? { tool_calls: message.tool_calls.map((call) => ({ ...call, id: prefix + call.id })) } : {}),
     })));
+    this.model = model;
     this.save(model);
+  }
+
+  /** Tell the model about something that happened after its last answer. */
+  note(text: string): void {
+    const last = this.messages.at(-1);
+    if (!last || last.role !== "assistant") return;
+    this.messages[this.messages.length - 1] = { ...last, content: `${last.content}\n[${text}]`.trimStart() };
+    this.save(this.model);
   }
 
   /** Start over. The saved copy of the old chat stays available to resume. */
@@ -166,6 +176,7 @@ export class LocalConversation {
     if (!data) return false;
     this.messages = data.messages;
     this.file = file;
+    this.model = data.model;
     return true;
   }
 

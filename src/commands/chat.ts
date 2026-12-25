@@ -102,6 +102,7 @@ import { ConsoleTaskContinuation, accountFingerprint, consoleWorkspaceState, obs
 import { parseOneTurnSkill } from "./one_turn_skill.js";
 import { APPROVAL_MODE_HELP, APPROVAL_MODES, ApprovalSession, type ApprovalMode } from "../core/approval_policy.js";
 import { clipboardHint, readClipboard } from "../core/clipboard.js";
+import { EditJournal } from "../core/edit_journal.js";
 import { LocalConversation, chatsDir, type SavedChatSummary } from "../core/local_conversation.js";
 import { DEFAULT_LOCAL_SILENCE_MS, TurnDeadline, untilAborted } from "../core/turn_deadline.js";
 import { LiveReply, formatSeconds, formatTokens, toolLine, toolResultLines } from "../ui/live_turn.js";
@@ -843,6 +844,7 @@ export interface LocalTurnDeps {
     readonly shellCwd?: string;
     readonly shellContext?: string;
     readonly configuredTestCommand?: string;
+    journal?: EditJournal | null;
     close?(): void;
   };
   /** Reuse runTurn's lifecycle; direct callers get a fresh one automatically. */
@@ -916,6 +918,8 @@ export async function runLocalTurn(
   const brain: Brain = deps.brain ?? ollama!;
   const deltaProgress = new ModelTextProgress();
   const exec = deps.exec ?? new ToolExecutor(cwd);
+  const journal = exec.journal ?? null;
+  journal?.beginTurn(deps.userText ?? prompt);
   const seenCallIds = new Set<string>();
   const controller = new AbortController();
   const renderer = new HostRenderer({ poolGb: 5, json: ctx.flags.json });
@@ -1144,7 +1148,8 @@ export async function runLocalTurn(
           } else if (!supersededBySteer()) {
             // Approval can take a while; a steer accepted during the prompt is
             // checked above, so an approved-but-stale write still never runs.
-            let result = await execute();
+            const commandDone = ev.name === "run_shell" || ev.name === "run_tests" ? journal?.beginCommand() : undefined;
+            let result = await execute().finally(() => commandDone?.());
             // Read-only transient failures only; a mutation is never replayed.
             for (let retry = 0; retry < TRANSIENT_READ_AUTO_RETRIES; retry += 1) {
               if (controller.signal.aborted || deps.steer?.hasPendingSteer() || !hostMayRetry(ev.name, classifyToolFailure(ev.name, result))) break;
@@ -1407,6 +1412,8 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
   const continuation = new ConsoleTaskContinuation(await consoleContinuationState(ctx));
   const conversation = new LocalConversation(process.stdin.isTTY ? chatsDir(ctx.flags.cwd) : null);
   skillOpts = { ...skillOpts, conversation };
+  const journal = new EditJournal();
+  consoleShell.exec.journal = journal;
   if (!process.stdin.isTTY) return replLines(ctx, skillOpts, consoleShell, process.stdin, authRepair, continuation);
 
   const buf = new InputBuffer();
@@ -1532,7 +1539,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
   }
   repaint();
 
-  /** /new, /resume and /permissions act on this console only and never reach a
+  /** /new, /resume, /undo and /permissions act on this console only and never reach a
    * model. Returns false when `line` is something else. */
   const consoleCommand = (line: string): boolean => {
     const [name, ...rest] = line.trim().split(/\s+/);
@@ -1552,11 +1559,36 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
       if (rules.workspace.length) write(`  this workspace: ${sanitizeTerm(rules.workspace.join(", "))}`);
       return true;
     }
-    if (name !== "/new" && name !== "/resume") return false;
+    if (name !== "/new" && name !== "/resume" && name !== "/undo") return false;
     if (busy) { write(`${name} waits for the current turn to finish.`); return true; }
     if (name === "/new") {
       conversation.clear();
       write(localChat ? "New chat. The previous one is still in /resume list." : "Local chat memory cleared. For hosted chat use /auth new.");
+      return true;
+    }
+    if (name === "/undo") {
+      const redo = rest[0] === "redo";
+      if (rest.length > 1 || (rest[0] && !redo)) { write("usage: /undo [redo]"); return true; }
+      const turn = redo ? journal.takeRedo() : journal.takeUndo();
+      if (!turn) {
+        write(redo ? "Nothing to redo." : localChat ? "Nothing to undo: no file edits from this session." : "/undo covers local chat only. /review shows and reverts other changes.");
+        return true;
+      }
+      const outcome = consoleShell.exec.applyJournal(turn, redo ? "redo" : "undo");
+      if ("busy" in outcome) { journal.settle(turn, turn.edits, redo ? "undo" : "redo"); write(`Not now: ${outcome.busy}.`); return true; }
+      const { applied, skipped } = outcome;
+      journal.settle(turn, applied, redo ? "redo" : "undo");
+      write(sanitizeTerm(`${redo ? "Redid" : "Undid"} "${oneLine(turn.title, 60)}": ${applied.length} ${applied.length === 1 ? "file" : "files"}`));
+      for (const edit of applied) {
+        const target = redo ? edit.after : edit.before;
+        write(sanitizeTerm(`  ${target === null ? "removed" : (redo ? edit.before : edit.after) === null ? "created" : "restored"} ${edit.path}`));
+      }
+      for (const skip of skipped) write(theme.red(sanitizeTerm(`  left alone ${skip.path} · ${skip.reason}`)));
+      if (turn.commands && !redo) write(theme.dim(`  That turn also ran ${turn.commands} ${turn.commands === 1 ? "command" : "commands"}; other effects of commands stay.`));
+      if (applied.length) {
+        if (!redo) write(theme.dim("  /undo redo brings it back · /undo again goes one turn further"));
+        conversation.note(`The user then ${redo ? "restored" : "undid"} the file edits of "${oneLine(turn.title, 60)}": ${applied.map((edit) => edit.path).join(", ")}. Read files again before editing.`);
+      }
       return true;
     }
     const chats = conversation.saved();
@@ -1664,6 +1696,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
       if (input.kind === "profile") {
         if (consoleShell.profileCommand(input)) {
           skillOpts = { ...skillOpts, exec: consoleShell.exec };
+          consoleShell.exec.journal = journal;
           discardQueue("shell profile changed");
         }
         return "completed";
@@ -1960,7 +1993,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
 
     const onSubmit = async (): Promise<void> => {
       const raw = buf.value;
-      if (/^\s*\/(?:permissions|new|resume)(?:\s|$)/.test(raw)) {
+      if (/^\s*\/(?:permissions|new|resume|undo)(?:\s|$)/.test(raw)) {
         buf.clear();
         process.stdout.write("\n");
         consoleCommand(raw);
