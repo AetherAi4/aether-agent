@@ -58,6 +58,8 @@ export interface OllamaBrainOptions {
 }
 
 const DEFAULT_MAX_TURNS = 24;
+/** Replies in a row that may hit the length limit before the run gives up. */
+const MAX_CUT_REPLIES = 3;
 
 // The canonical tools, advertised to the model as OpenAI function schemas. The
 // ONE implementation lives host-side in tool_executor.ts; this only describes
@@ -252,6 +254,7 @@ export class OllamaBrain implements Brain {
     let reason = "";
     let ok = true;
     let result = "";
+    let cutReplies = 0;
     try {
       for (let turn = 0; turn < maxTurns; turn += 1) {
         if (this.aborted) {
@@ -330,6 +333,20 @@ export class OllamaBrain implements Brain {
           }
           continue;
         }
+        cutReplies = reply.truncated && calls.length === 0 ? cutReplies + 1 : 0;
+        if (cutReplies > 0) {
+          // A reply that stops at the length limit is not an answer.
+          messages.push(assistantTurn(reply));
+          if (cutReplies < MAX_CUT_REPLIES && turn < maxTurns - 1) {
+            messages.push({ role: "user", content: "[Your last reply was cut off at the length limit, and no tool ran. Answer again, shorter: call the next tool directly, and split a large edit into smaller ones.]" });
+            continue;
+          }
+          ok = false;
+          reason = "unverified";
+          result = "stopped: the model's reply was cut off at the length limit.";
+          this.queue.push({ type: "error", msg: "The model's reply was cut off at the length limit. Ask for a smaller step, or load the model with a larger context window." });
+          break;
+        }
         if (calls.length === 0) {
           // No tool call -> this is the final answer. Surface it and finish.
           result = (reply.content || "").trim() || "done";
@@ -359,6 +376,16 @@ export class OllamaBrain implements Brain {
             continue;
           }
           const args = parseArgs(call.function.arguments);
+          if (args === null) {
+            // Guessing at broken JSON could write half a file, so the model resends it.
+            messages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              name: call.function.name,
+              content: `[not executed: the arguments were ${reply.truncated ? "cut off at the length limit" : "not a valid JSON object"}. Send the call again${reply.truncated ? ", with less in it" : ""}.]`,
+            });
+            continue;
+          }
           const waiting = this.waitForTool(call.id);
           this.queue.push({ type: "tool_call", id: call.id, name: call.function.name, args });
           const toolResult = await waiting;
@@ -420,14 +447,14 @@ function assistantTurn(reply: ChatReply): ChatMessage {
   };
 }
 
-/** Parse a tool_call arguments JSON string into a record (never throws). */
-function parseArgs(raw: string): Record<string, unknown> {
-  if (!raw) return {};
+/** Parse a tool_call arguments JSON string into a record, or null when it is not one. */
+function parseArgs(raw: string): Record<string, unknown> | null {
+  if (!raw.trim()) return {};
   try {
     const v = JSON.parse(raw) as unknown;
-    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
-    return {};
+    return null;
   }
 }
 

@@ -80,6 +80,8 @@ export interface ChatReply {
   readonly role: ChatRole;
   readonly content: string;
   readonly tool_calls?: readonly ToolCall[];
+  /** The reply hit the token or context limit, so it stops mid-thought. */
+  readonly truncated?: boolean;
   /** Tokens the server counted, when it reported them. */
   readonly usage?: { readonly prompt: number; readonly completion: number };
 }
@@ -235,23 +237,60 @@ function candidates(content: string): string[] {
 }
 
 /**
+ * Qwen's own tool-call form, which servers normally parse and sometimes leave in
+ * the text: `<function=NAME><parameter=KEY>value</parameter>…</function>`.
+ * Values are raw text. Only whole calls outside code fences are taken, and a
+ * value keeps its spelling except where the tool declares an integer.
+ */
+function nativeCalls(content: string, tools: readonly ToolSchema[]): { name: string; args: Record<string, unknown> }[] {
+  const out: { name: string; args: Record<string, unknown> }[] = [];
+  let fenced = false;
+  let after = 0;
+  for (const match of content.matchAll(/<function=([A-Za-z_][\w-]*)>([\s\S]*?)<\/function>/g)) {
+    // Fences are counted between calls only: one inside a parameter is file content.
+    if ((content.slice(after, match.index).match(/^\s*```/gm)?.length ?? 0) % 2 === 1) fenced = !fenced;
+    after = match.index + match[0].length;
+    if (fenced) continue;
+    const schema = tools.find((tool) => tool.function.name === match[1]);
+    if (!schema) continue;
+    const properties = isRecord(schema.function.parameters?.["properties"]) ? schema.function.parameters["properties"] : {};
+    const args: Record<string, unknown> = {};
+    for (const part of match[2]!.matchAll(/<parameter=([A-Za-z_]\w*)>([\s\S]*?)<\/parameter>/g)) {
+      // The format puts one newline after the opening tag and one before the closing.
+      const value = part[2]!.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+      const spec = properties[part[1]!];
+      args[part[1]!] = isRecord(spec) && spec["type"] === "integer" && /^\s*-?\d+\s*$/.test(value) ? Number(value) : value;
+    }
+    out.push({ name: match[1]!, args });
+  }
+  return out;
+}
+
+/**
  * Recover OpenAI-shaped tool_calls from message content. Empty if none.
+ * Qwen's native form counts only for a name in `tools`, the tools on offer.
  * Deduplicates identical (name,args) and assigns stable ids call-1, call-2, …
  * `arguments` is a JSON STRING (matches the OpenAI tool_call contract).
  */
-export function extractToolCalls(content: string | null | undefined): ToolCall[] {
+export function extractToolCalls(content: string | null | undefined, tools: readonly ToolSchema[] = []): ToolCall[] {
   if (!content) return [];
   const seen = new Set<string>();
   const calls: ToolCall[] = [];
-  for (const frag of candidates(content)) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(frag);
-    } catch {
-      continue;
+  const found = nativeCalls(content, tools);
+  // JSON inside a native call's parameter is that call's data, not another call.
+  if (found.length === 0) {
+    for (const frag of candidates(content)) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(frag);
+      } catch {
+        continue;
+      }
+      const nc = asCall(parsed);
+      if (nc) found.push(nc);
     }
-    const nc = asCall(parsed);
-    if (!nc) continue;
+  }
+  for (const nc of found) {
     const key = nc.name + " " + stableStringify(nc.args);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -304,13 +343,14 @@ async function readStream(
   body: ReadableStream<Uint8Array>,
   onChunk: () => void,
   onDelta: (delta: ChatDelta) => void,
-): Promise<{ content: string; toolCalls: unknown[]; usage: ChatReply["usage"] }> {
+): Promise<{ content: string; toolCalls: unknown[]; truncated: boolean; usage: ChatReply["usage"] }> {
   const decoder = new TextDecoder();
   const calls: { index: number; id: string; name: string; args: string }[] = [];
   let content = "";
   let usage: ChatReply["usage"];
   let pending = "";
   let finished = false;
+  let truncated = false;
   const line = (raw: string): void => {
     if (!raw.startsWith("data:")) return;
     const data = raw.slice(5).trim();
@@ -320,12 +360,14 @@ async function readStream(
     if (!isRecord(frame)) return;
     if (frame["error"]) {
       const error = frame["error"];
-      throw new Error(`Ollama stream failed: ${String(isRecord(error) ? error["message"] : error).slice(0, 300)}`);
+      const text = String(isRecord(error) ? error["message"] : error);
+      throw new Error(`Ollama stream failed: ${text.slice(0, 300)}${errorHint(text)}`);
     }
     usage = usageOf(frame["usage"]) ?? usage;
     const choices = frame["choices"];
     const choice = Array.isArray(choices) && isRecord(choices[0]) ? choices[0] : {};
     if (choice["finish_reason"]) finished = true;
+    if (choice["finish_reason"] === "length") truncated = true;
     const delta = isRecord(choice["delta"]) ? choice["delta"] : {};
     const text = typeof delta["content"] === "string" ? delta["content"] : "";
     const reasoning = typeof delta["reasoning"] === "string" ? delta["reasoning"]
@@ -354,7 +396,29 @@ async function readStream(
   if (pending) line(pending);
   // A connection cut mid-answer must not pass for a finished one.
   if (!finished) throw new Error("Ollama closed the stream before the reply was complete.");
-  return { content, usage, toolCalls: calls.map((call) => ({ id: call.id, function: { name: call.name, arguments: call.args } })) };
+  return { content, usage, truncated, toolCalls: calls.map((call) => ({ id: call.id, function: { name: call.name, arguments: call.args } })) };
+}
+
+/** What to do about a server error, when the text says what went wrong. */
+function errorHint(text: string): string {
+  if (/exceed\w*.{0,40}context|context.{0,40}exceed/i.test(text)) {
+    return " The conversation no longer fits the model's context window. Start a new chat, or load the model with a larger window.";
+  }
+  if (/out of memory|requires more system memory|unable to allocate|failed to allocate|CUDA error/i.test(text)) {
+    return " The model did not fit in memory. Unload other models ('ollama ps', then 'ollama stop <model>'), " +
+      "use a smaller context window, or pick a smaller model.";
+  }
+  return "";
+}
+
+/** The per-request window of a llama.cpp server, which has /props and no /api/ps. */
+async function llamaServerContext(host: string): Promise<number | null> {
+  const response = await fetch(`${host}/props`, { signal: AbortSignal.timeout(2_000) });
+  if (!response.ok) return null;
+  const json = await response.json() as unknown;
+  const settings = isRecord(json) && isRecord(json["default_generation_settings"]) ? json["default_generation_settings"] : {};
+  const length = Number(settings["n_ctx"]);
+  return Number.isInteger(length) && length > 0 ? length : null;
 }
 
 /** Context window the loaded model really runs with. Ollama silently drops the
@@ -363,6 +427,7 @@ export async function loadedContextLength(model: string, rawHost?: string): Prom
   try {
     const host = normalizeOllamaHost(rawHost || process.env["OLLAMA_HOST"] || DEFAULT_OLLAMA_HOST);
     const response = await fetch(`${host}/api/ps`, { signal: AbortSignal.timeout(2_000) });
+    if (response.status === 404) return await llamaServerContext(host);
     if (!response.ok) return null;
     const json = await response.json() as unknown;
     const models = isRecord(json) && Array.isArray(json["models"]) ? json["models"] : [];
@@ -453,7 +518,7 @@ export async function ollamaChat(
             `Server said: ${text.slice(0, 300)}`,
         );
       }
-      throw new Error(`Ollama error ${res.status} at ${url}: ${text.slice(0, 300)}`);
+      throw new Error(`Ollama error ${res.status} at ${url}: ${text.slice(0, 300)}${errorHint(text)}`);
     }
 
     if (opts.onDelta && res.body && /event-stream/i.test(res.headers.get("content-type") ?? "")) {
@@ -464,8 +529,9 @@ export async function ollamaChat(
         throw err;
       }
       const named = normalizeToolCalls(streamed.toolCalls.filter((call) => isRecord(call) && isRecord(call["function"]) && call["function"]["name"]));
-      const calls = named.length > 0 ? named : extractToolCalls(streamed.content);
+      const calls = named.length > 0 ? named : extractToolCalls(streamed.content, opts.tools);
       return { role: "assistant", content: streamed.content, ...(calls.length > 0 ? { tool_calls: calls } : {}),
+        ...(streamed.truncated ? { truncated: true } : {}),
         ...(streamed.usage ? { usage: streamed.usage } : {}) };
     }
 
@@ -482,12 +548,13 @@ export async function ollamaChat(
     const content = typeof message["content"] === "string" ? message["content"] : "";
 
     const structured = normalizeToolCalls(message["tool_calls"]);
-    const toolCalls = structured.length > 0 ? structured : extractToolCalls(content);
+    const toolCalls = structured.length > 0 ? structured : extractToolCalls(content, opts.tools);
 
     const reply: ChatReply = {
       role: "assistant",
       content,
       ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      ...(first["finish_reason"] === "length" ? { truncated: true } : {}),
       ...(usageOf(json["usage"]) ? { usage: usageOf(json["usage"])! } : {}),
     };
     return reply;
