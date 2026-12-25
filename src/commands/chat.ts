@@ -48,7 +48,7 @@ import { ModelOutputBudget } from "../core/model_output_budget.js";
 import { sanitizeTerm, visibleWidth } from "../ui/text.js";
 import { registerRestore } from "../ui/restore.js";
 import {
-  acceptSlashPicker, moveSlashPicker, openSlashPicker, refreshSlashPicker, renderSlashPicker, slashDraft,
+  acceptSlashPicker, slashPickerRuns, moveSlashPicker, openSlashPicker, refreshSlashPicker, renderSlashPicker, slashDraft,
   type SlashPickerState,
 } from "./slash_picker.js";
 // history_store.ts (origin/main's own persistence + AETHER_NO_HISTORY opt-out)
@@ -2520,11 +2520,12 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
           return;
         case "submit":
           if (picker) {
+            const runs = slashPickerRuns(picker, buf.value);
             const accepted = acceptSlashPicker(picker, buf.value, buf.pos);
             picker = null;
             if (accepted) buf.replace(accepted.value, accepted.cursor);
             repaint();
-            return;
+            if (!runs) return;
           }
           // While the popout is open, Enter drills into the agent under the
           // cursor instead of submitting the input buffer as a chat turn

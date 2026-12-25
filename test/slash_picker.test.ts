@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { COMMAND_MANIFEST, commandInvocationStatus, findManifestCommand, type CommandManifestEntry } from "../src/commands/command_manifest.js";
 import {
-  acceptSlashPicker, moveSlashPicker, openSlashPicker, refreshSlashPicker, renderSlashPicker, slashDraft, slashPickerMatches,
+  acceptSlashPicker, moveSlashPicker, openSlashPicker, refreshSlashPicker, renderSlashPicker, slashDraft, slashPickerMatches, slashPickerRuns,
 } from "../src/commands/slash_picker.js";
 import { visibleWidth } from "../src/ui/text.js";
 
@@ -77,4 +77,15 @@ test("real manifest is the sole source and hides out-of-scope entries", () => {
   assert.ok(matches.every(entry => !entry.hidden && !entry.sessionScope));
   assert.ok(matches.some(entry => entry.name === "help"));
   assert.ok(!matches.some(entry => entry.name === "browser"));
+});
+
+test("Enter runs only the highlighted command typed in full", () => {
+  const typed = (value: string) => refreshSlashPicker(openSlashPicker("/", "", 0)!, value)!;
+  assert.equal(slashPickerRuns(typed("/exit"), "/exit"), true);
+  assert.equal(slashPickerRuns(typed("/quit"), "/quit"), true, "aliases count");
+  assert.equal(slashPickerRuns(typed("/exi"), "/exi"), false);
+  assert.equal(slashPickerRuns(typed("/nope"), "/nope"), false);
+  const goals = typed("/goals");
+  assert.equal(slashPickerRuns(refreshSlashPicker(goals, "/goal")!, "/goal"), true, "an edited name wins over the old highlight");
+  assert.equal(slashPickerRuns(moveSlashPicker(typed("/goal"), "/goal", 1), "/goal"), false, "a moved highlight completes");
 });

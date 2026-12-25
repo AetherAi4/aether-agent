@@ -108,8 +108,9 @@ newline entry. This setting affects only the raw TTY composer.
 Typing `/` at the start of an idle raw TTY draft opens a bounded command
 picker. Rows show canonical names, argument hints, and descriptions from the
 command manifest; commands owned by managed agent chat are omitted. Up/Down or
-Tab changes the selection. Enter inserts the selected command into the editable
-draft; press Enter again to run it. Escape restores the draft and cursor from
+Tab changes the selection. Enter runs a selected command whose name you typed in
+full. Otherwise it inserts the selected command into the editable draft; press
+Enter again to run it. Escape restores the draft and cursor from
 before the picker opened. With no match, Enter dismisses the picker and keeps
 the literal slash text for a later explicit submission. Pasted text, ongoing
 turns, and non-TTY input do not open the picker. Tab can also open it for an

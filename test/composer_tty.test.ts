@@ -121,10 +121,10 @@ test("LF-as-submit setting retains legacy raw TTY behavior", async () => {
   });
 });
 
-test("slash picker inserts text on Enter; only a later Enter runs the command", async () => {
+test("slash picker completes a partial name on Enter and runs a full one", async () => {
   await withComposer(false, async ({ key, output, until, modelCalls, resize }) => {
     resize(160, 24);
-    key("/clear");
+    key("/clea");
     assert.match(output(), /> \/clear/);
     const beforeAccept = output().length;
     key("\r");
@@ -133,6 +133,10 @@ test("slash picker inserts text on Enter; only a later Enter runs the command", 
     assert.equal(modelCalls(), 0);
     key("\r");
     await until("\x1b[2J\x1b[H");
+    const beforeFull = output().length;
+    key("/clear\r"); // typed in full: one Enter
+    await new Promise(resolve => setTimeout(resolve, 50)); // the prompt must be idle again
+    assert.match(output().slice(beforeFull), /\x1b\[2J\x1b\[H/);
     key("/no-such-command");
     assert.match(output(), /No matching commands/);
     const beforeDismiss = output().length;
