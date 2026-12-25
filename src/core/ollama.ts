@@ -62,13 +62,26 @@ export interface ChatOptions {
   readonly tools?: readonly ToolSchema[];
   /** Explicit temperature override; wins over the per-model profile default. */
   readonly temperature?: number;
+  /** Longest silence tolerated: the whole request, or between streamed chunks. */
   readonly timeoutMs?: number;
+  /** Cancels the HTTP request, so Ollama stops generating too. */
+  readonly signal?: AbortSignal;
+  /** Stream the reply and report each piece as it arrives. */
+  readonly onDelta?: (delta: ChatDelta) => void;
+}
+
+export interface ChatDelta {
+  readonly text: string;
+  /** Model reasoning, which is progress but never part of the answer. */
+  readonly reasoning: string;
 }
 
 export interface ChatReply {
   readonly role: ChatRole;
   readonly content: string;
   readonly tool_calls?: readonly ToolCall[];
+  /** Tokens the server counted, when it reported them. */
+  readonly usage?: { readonly prompt: number; readonly completion: number };
 }
 
 // --- per-model sampling (port of profiles.py spirit) ------------------------
@@ -279,8 +292,89 @@ function normalizeToolCalls(raw: unknown): ToolCall[] {
 }
 
 // --- the client -------------------------------------------------------------
+function usageOf(raw: unknown): ChatReply["usage"] {
+  if (!isRecord(raw)) return undefined;
+  const prompt = Number(raw["prompt_tokens"]);
+  const completion = Number(raw["completion_tokens"]);
+  return Number.isFinite(prompt) && Number.isFinite(completion) ? { prompt, completion } : undefined;
+}
+
+/** Fold an OpenAI-style SSE body into one message. */
+async function readStream(
+  body: ReadableStream<Uint8Array>,
+  onChunk: () => void,
+  onDelta: (delta: ChatDelta) => void,
+): Promise<{ content: string; toolCalls: unknown[]; usage: ChatReply["usage"] }> {
+  const decoder = new TextDecoder();
+  const calls: { index: number; id: string; name: string; args: string }[] = [];
+  let content = "";
+  let usage: ChatReply["usage"];
+  let pending = "";
+  let finished = false;
+  const line = (raw: string): void => {
+    if (!raw.startsWith("data:")) return;
+    const data = raw.slice(5).trim();
+    if (data === "[DONE]") { finished = true; return; }
+    let frame: unknown;
+    try { frame = JSON.parse(data); } catch { return; }
+    if (!isRecord(frame)) return;
+    if (frame["error"]) {
+      const error = frame["error"];
+      throw new Error(`Ollama stream failed: ${String(isRecord(error) ? error["message"] : error).slice(0, 300)}`);
+    }
+    usage = usageOf(frame["usage"]) ?? usage;
+    const choices = frame["choices"];
+    const choice = Array.isArray(choices) && isRecord(choices[0]) ? choices[0] : {};
+    if (choice["finish_reason"]) finished = true;
+    const delta = isRecord(choice["delta"]) ? choice["delta"] : {};
+    const text = typeof delta["content"] === "string" ? delta["content"] : "";
+    const reasoning = typeof delta["reasoning"] === "string" ? delta["reasoning"]
+      : typeof delta["reasoning_content"] === "string" ? delta["reasoning_content"] : "";
+    for (const part of Array.isArray(delta["tool_calls"]) ? delta["tool_calls"] : []) {
+      if (!isRecord(part)) continue;
+      const fn = isRecord(part["function"]) ? part["function"] : {};
+      const index = typeof part["index"] === "number" ? part["index"] : calls.length;
+      const id = typeof part["id"] === "string" ? part["id"] : "";
+      const args = typeof fn["arguments"] === "string" ? fn["arguments"] : fn["arguments"] ? JSON.stringify(fn["arguments"]) : "";
+      // Some servers reuse index 0 for every call; a new id is a new call.
+      const known = calls.filter((call) => call.index === index && (!id || call.id === id)).at(-1);
+      if (known) { known.args += args; if (typeof fn["name"] === "string" && !known.name) known.name = fn["name"]; }
+      else calls.push({ index, id, name: typeof fn["name"] === "string" ? fn["name"] : "", args });
+    }
+    content += text;
+    if (text || reasoning) onDelta({ text, reasoning });
+  };
+  for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
+    onChunk();
+    pending += decoder.decode(chunk, { stream: true });
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() ?? "";
+    for (const entry of lines) line(entry);
+  }
+  if (pending) line(pending);
+  // A connection cut mid-answer must not pass for a finished one.
+  if (!finished) throw new Error("Ollama closed the stream before the reply was complete.");
+  return { content, usage, toolCalls: calls.map((call) => ({ id: call.id, function: { name: call.name, arguments: call.args } })) };
+}
+
+/** Context window the loaded model really runs with. Ollama silently drops the
+ * oldest messages past it, so guessing high loses the task. Null = unknown. */
+export async function loadedContextLength(model: string, rawHost?: string): Promise<number | null> {
+  try {
+    const host = normalizeOllamaHost(rawHost || process.env["OLLAMA_HOST"] || DEFAULT_OLLAMA_HOST);
+    const response = await fetch(`${host}/api/ps`, { signal: AbortSignal.timeout(2_000) });
+    if (!response.ok) return null;
+    const json = await response.json() as unknown;
+    const models = isRecord(json) && Array.isArray(json["models"]) ? json["models"] : [];
+    const wanted = model.includes(":") ? model : `${model}:latest`;
+    const found = models.find((item) => isRecord(item) && (item["name"] === wanted || item["model"] === wanted));
+    const length = isRecord(found) ? Number(found["context_length"]) : NaN;
+    return Number.isInteger(length) && length > 0 ? length : null;
+  } catch { return null; }
+}
+
 /**
- * One non-streaming chat turn against an Ollama OpenAI-compatible endpoint.
+ * One chat turn against an Ollama OpenAI-compatible endpoint.
  * Throws an Error with an actionable hint when Ollama is unreachable or the
  * model is not pulled. On success returns {role, content, tool_calls?}, where
  * tool_calls is taken from the structured field when present, else RECOVERED
@@ -299,7 +393,8 @@ export async function ollamaChat(
   const body: Record<string, unknown> = {
     model,
     messages,
-    stream: false,
+    stream: Boolean(opts.onDelta),
+    ...(opts.onDelta ? { stream_options: { include_usage: true } } : {}),
     temperature,
     top_p: sampling.top_p,
     top_k: sampling.top_k,
@@ -308,9 +403,17 @@ export async function ollamaChat(
 
   const controller = new AbortController();
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const timedOut = (): Error =>
-    new Error(`Ollama request timed out after ${Math.round(timeoutMs / 1000)}s (${url}).`);
+  let timer = setTimeout(() => controller.abort(), timeoutMs);
+  const stillAlive = (): void => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  };
+  const cancel = (): void => controller.abort();
+  if (opts.signal?.aborted) cancel();
+  else opts.signal?.addEventListener("abort", cancel, { once: true });
+  const timedOut = (): Error => opts.signal?.aborted
+    ? new DOMException("Ollama request cancelled", "AbortError")
+    : new Error(`Ollama request timed out after ${Math.round(timeoutMs / 1000)}s (${url}).`);
   const isAbort = (err: unknown): boolean => {
     const msg = err instanceof Error ? err.message : String(err);
     return (err instanceof Error && err.name === "AbortError") || msg.includes("aborted");
@@ -353,6 +456,19 @@ export async function ollamaChat(
       throw new Error(`Ollama error ${res.status} at ${url}: ${text.slice(0, 300)}`);
     }
 
+    if (opts.onDelta && res.body && /event-stream/i.test(res.headers.get("content-type") ?? "")) {
+      let streamed: Awaited<ReturnType<typeof readStream>>;
+      try { streamed = await readStream(res.body, stillAlive, opts.onDelta); }
+      catch (err) {
+        if (controller.signal.aborted) throw timedOut();
+        throw err;
+      }
+      const named = normalizeToolCalls(streamed.toolCalls.filter((call) => isRecord(call) && isRecord(call["function"]) && call["function"]["name"]));
+      const calls = named.length > 0 ? named : extractToolCalls(streamed.content);
+      return { role: "assistant", content: streamed.content, ...(calls.length > 0 ? { tool_calls: calls } : {}),
+        ...(streamed.usage ? { usage: streamed.usage } : {}) };
+    }
+
     let json: Record<string, unknown> = {};
     try {
       json = (await res.json()) as Record<string, unknown>;
@@ -372,9 +488,11 @@ export async function ollamaChat(
       role: "assistant",
       content,
       ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      ...(usageOf(json["usage"]) ? { usage: usageOf(json["usage"])! } : {}),
     };
     return reply;
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", cancel);
   }
 }

@@ -3533,6 +3533,125 @@ export const COMMAND_MANIFEST_SOURCE: readonly CommandManifestEntry[] = [
     }
   },
   {
+    "key": "slash:permissions",
+    "surface": "slash",
+    "name": "permissions",
+    "aliases": [],
+    "compatibilityAliases": [],
+    "deprecatedAliases": [],
+    "args": "ask|edits|auto|reset",
+    "summary": "show or change when tool calls ask first",
+    "detailedHelp": "/permissions ask|edits|auto|reset\nshow or change when tool calls ask first",
+    "section": "Session",
+    "hidden": false,
+    "permissionClass": "local-write",
+    "availability": {
+      "state": "runtime-dependent",
+      "capabilityRequirements": []
+    },
+    "telemetryName": "slash.permissions",
+    "acceptedGlobalFlags": [],
+    "ownedFlags": {},
+    "handler": {
+      "id": "handler:slash:permissions",
+      "kind": "host",
+      "module": "src/commands/slash.ts",
+      "symbol": "handleSlash"
+    },
+    "docs": {
+      "kind": "manifest",
+      "module": "src/commands/command_manifest_data.ts",
+      "symbol": "COMMAND_MANIFEST_SOURCE",
+      "target": "permissions",
+      "usage": "/permissions ask|edits|auto|reset",
+      "visible": true,
+      "disposition": "generated"
+    },
+    "release": {
+      "disposition": "new",
+      "note": "Adds approval modes and always-allow rules to the coding console."
+    }
+  },
+  {
+    "key": "slash:new",
+    "surface": "slash",
+    "name": "new",
+    "aliases": [],
+    "compatibilityAliases": [],
+    "deprecatedAliases": [],
+    "summary": "start a new local chat",
+    "detailedHelp": "/new\nstart a new local chat",
+    "section": "Session",
+    "hidden": false,
+    "permissionClass": "local-write",
+    "availability": {
+      "state": "runtime-dependent",
+      "capabilityRequirements": []
+    },
+    "telemetryName": "slash.new",
+    "acceptedGlobalFlags": [],
+    "ownedFlags": {},
+    "handler": {
+      "id": "handler:slash:new",
+      "kind": "host",
+      "module": "src/commands/slash.ts",
+      "symbol": "handleSlash"
+    },
+    "docs": {
+      "kind": "manifest",
+      "module": "src/commands/command_manifest_data.ts",
+      "symbol": "COMMAND_MANIFEST_SOURCE",
+      "target": "new",
+      "usage": "/new",
+      "visible": true,
+      "disposition": "generated"
+    },
+    "release": {
+      "disposition": "new",
+      "note": "Starts local chat memory over; the previous chat stays resumable."
+    }
+  },
+  {
+    "key": "slash:resume",
+    "surface": "slash",
+    "name": "resume",
+    "aliases": [],
+    "compatibilityAliases": [],
+    "deprecatedAliases": [],
+    "args": "list|<id>",
+    "summary": "continue a saved local chat",
+    "detailedHelp": "/resume list|<id>\ncontinue a saved local chat",
+    "section": "Session",
+    "hidden": false,
+    "permissionClass": "read-only",
+    "availability": {
+      "state": "runtime-dependent",
+      "capabilityRequirements": []
+    },
+    "telemetryName": "slash.resume",
+    "acceptedGlobalFlags": [],
+    "ownedFlags": {},
+    "handler": {
+      "id": "handler:slash:resume",
+      "kind": "host",
+      "module": "src/commands/slash.ts",
+      "symbol": "handleSlash"
+    },
+    "docs": {
+      "kind": "manifest",
+      "module": "src/commands/command_manifest_data.ts",
+      "symbol": "COMMAND_MANIFEST_SOURCE",
+      "target": "resume",
+      "usage": "/resume list|<id>",
+      "visible": true,
+      "disposition": "generated"
+    },
+    "release": {
+      "disposition": "new",
+      "note": "Restores a saved local chat for this workspace."
+    }
+  },
+  {
     "key": "slash:clear",
     "surface": "slash",
     "name": "clear",

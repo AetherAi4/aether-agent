@@ -1,5 +1,6 @@
 import { validateToolCall, type ValidatedToolArgs } from "./tool_registry.js";
 import { decideGate } from "./autonomy.js";
+import type { ApprovalOffer, ApprovalSession } from "./approval_policy.js";
 import type { PermissionMode } from "../types.js";
 
 /** A validated, copied call is the only call that may follow this review. */
@@ -40,6 +41,22 @@ export function terminalSafeReview(value: string, preserveNewlines = true): stri
   });
 }
 
+const REVIEW_TITLE: Readonly<Record<string, string>> = {
+  run_shell: "Run command", run_tests: "Run tests", git_commit: "Commit changes",
+  write_file: "Write file", patch_file: "Edit file",
+};
+
+const PREVIEW_ROWS = 12;
+
+function contentPreview(content: string): string {
+  const rows = content.replace(/\n$/, "").split("\n");
+  const shown = rows.slice(0, PREVIEW_ROWS).map((row) => `\n    + ${terminalSafeReview(row.slice(0, 160))}${row.length > 160 ? " …" : ""}`).join("");
+  const more = rows.length > PREVIEW_ROWS ? `\n    … ${rows.length - PREVIEW_ROWS} more lines` : "";
+  return `\n  ${rows.length} ${rows.length === 1 ? "line" : "lines"}, ${Buffer.byteLength(content, "utf8")} B${shown}${more}`;
+}
+
+/** What the operator is asked to approve: every byte of the call that matters,
+ * escaped, with the place it runs. The question itself belongs to the prompt. */
 export function formatToolApprovalReview(
   name: string,
   args: ValidatedToolArgs,
@@ -47,17 +64,21 @@ export function formatToolApprovalReview(
   fileRoot: string,
   patchPreview?: string,
 ): string {
-  const field = name === "run_shell" || name === "run_tests"
-    ? "command"
-    : name === "git_commit" ? "message" : "path";
-  const detail = args[field];
-  const lines = typeof detail === "string" && detail.length > 0
-    ? terminalSafeReview(detail).split("\n").map((line, index) => `  ${index + 1} | ${line}`).join("\n")
-    : "  (no command configured)";
-  const diff = name === "patch_file" && patchPreview
-    ? `\nAffected diff (escaped for terminal safety):\n${terminalSafeReview(patchPreview)}\n`
-    : "";
-  return `\nModel-requested tool approval\nTool: ${name}\nShell cwd: ${terminalSafeReview(shellCwd, false)}\nFile root: ${terminalSafeReview(fileRoot, false)}\n${field} (numbered rows preserve line breaks; controls and backslashes are escaped):\n${lines}${diff}\nDeclining offers an optional one-call instruction.\nRun this exact tool call? [y/N] `;
+  const shell = name === "run_shell" || name === "run_tests";
+  const detail = args[shell ? "command" : name === "git_commit" ? "message" : "path"];
+  const raw = typeof detail === "string" ? detail : "";
+  const safe = terminalSafeReview(raw);
+  const rows = safe.split("\n");
+  const body = raw.length === 0 ? "    (no command configured)"
+    : rows.length === 1 ? `    ${rows[0]}`
+      : rows.map((line, index) => `  ${String(index + 1).padStart(3)} | ${line}`).join("\n");
+  const place = shell ? `Shell cwd: ${terminalSafeReview(shellCwd, false)}` : `File root: ${terminalSafeReview(fileRoot, false)}`;
+  const elsewhere = shell && shellCwd !== fileRoot ? `\n  File root: ${terminalSafeReview(fileRoot, false)}` : "";
+  const escaped = safe !== raw ? "\n  (control characters and backslashes are shown escaped)" : "";
+  const content = name === "write_file" && typeof args["content"] === "string" ? args["content"] : null;
+  const size = content === null ? "" : contentPreview(content);
+  const diff = name === "patch_file" && patchPreview ? `\nAffected diff:\n${terminalSafeReview(patchPreview)}` : "";
+  return `\n▌ ${REVIEW_TITLE[name] ?? name}? · Model-requested ${name}\n${body}\n  ${place}${elsewhere}${size}${escaped}${diff}\n`;
 }
 
 export const MAX_DENIAL_FEEDBACK_BYTES = 512;
@@ -96,6 +117,15 @@ export function deniedToolResult(name: string, verdict: ToolApprovalVerdict): { 
   return { output: verdict.feedback ? `${base}\nOperator instruction for this denied call: ${verdict.feedback}` : base, exitCode: 1 };
 }
 
+export type ToolApprovalChoice = "once" | "session" | "workspace" | "deny";
+
+export interface ToolApprovalPrompt {
+  readonly review: string;
+  /** What "always" would cover, or null when this call must be asked each time. */
+  readonly offer: ApprovalOffer | null;
+  readonly risky: boolean;
+}
+
 export interface ToolApprovalRequest {
   callId: string;
   name: string;
@@ -108,6 +138,13 @@ export interface ToolApprovalRequest {
   fileRoot: string;
   patchPreview?: string;
   confirm: (review: string) => Promise<boolean>;
+  /** Interactive prompt with "always" choices. Without it, `confirm` asks y/N. */
+  choose?: (prompt: ToolApprovalPrompt) => Promise<ToolApprovalChoice>;
+  /** Operator-granted rules and session mode; consulted only where the gate
+   * would otherwise prompt, so it can never widen a refusal. */
+  session?: ApprovalSession;
+  /** The call runs without a prompt; `reason` says why, for the transcript. */
+  onAutoApprove?: (reason: string) => void;
   feedback?: () => Promise<string | null>;
   onDeny: () => void;
 }
@@ -117,15 +154,28 @@ export async function requestToolApproval(request: ToolApprovalRequest): Promise
     yes: request.yes,
     isTty: request.isTty,
   });
-  if (outcome === "allow") return { callId: request.callId, approved: true };
+  const approved: ToolApprovalVerdict = { callId: request.callId, approved: true };
+  if (outcome === "allow") return approved;
   if (outcome === "deny") {
     request.onDeny();
     return { callId: request.callId, approved: false };
   }
-  const approved = await request.confirm(formatToolApprovalReview(
-    request.name, request.args, request.shellCwd, request.fileRoot, request.patchPreview,
-  ));
-  if (approved) return { callId: request.callId, approved: true };
+  const decision = request.session?.decide(request.name, request.args, request.shellCwd)
+    ?? { allow: false as const, risky: false, offer: null };
+  if (decision.allow) {
+    request.onAutoApprove?.(decision.reason);
+    return approved;
+  }
+  const review = formatToolApprovalReview(request.name, request.args, request.shellCwd, request.fileRoot, request.patchPreview);
+  if (request.choose) {
+    const choice = await request.choose({ review, offer: decision.offer, risky: decision.risky });
+    if (choice !== "deny") {
+      if (choice !== "once" && decision.offer && request.session?.grant(decision.offer, choice) === false) {
+        request.onAutoApprove?.("remembered for this session only; the approvals file could not be written");
+      }
+      return approved;
+    }
+  } else if (await request.confirm(`${review}Declining offers an optional one-call instruction.\nRun this exact tool call? [y/N] `)) return approved;
   const feedback = boundedDenialFeedback(await request.feedback?.());
   return { callId: request.callId, approved: false, ...(feedback ? { feedback } : {}) };
 }

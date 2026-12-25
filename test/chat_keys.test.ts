@@ -12,7 +12,11 @@ test("paste markers", () => {
   assert.deepEqual(decodeKey("\x1b[200~"), { kind: "paste-start" });
   assert.deepEqual(decodeKey("\x1b[201~"), { kind: "paste-end" });
 });
-test("unknown escape is ignored", () => assert.deepEqual(decodeKey("\x1b[Z"), { kind: "ignore" }));
+test("unknown escape is ignored", () => assert.deepEqual(decodeKey("\x1b[99Z"), { kind: "ignore" }));
+test("shift-tab cycles approvals and ctrl-v pastes", () => {
+  assert.deepEqual(decodeKey("\x1b[Z"), { kind: "cycle-mode" });
+  assert.deepEqual(decodeKey("\x16"), { kind: "clipboard-paste" });
+});
 
 // ── Ctrl+C state machine ──────────────────────────────────────────────────
 

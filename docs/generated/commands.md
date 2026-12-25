@@ -1,5 +1,5 @@
 <!-- GENERATED FILE: run `npm run docs:generate`; do not edit by hand. -->
-<!-- manifest-digest: sha256:def6250fc8d0ac298249432af7f7bdf2286eb74cf4870321888702e04f9c33ea -->
+<!-- manifest-digest: sha256:a9070522b391db6746527f4afdf7a492491ba5607c1b309c1812be01a173c9ce -->
 # Generated command reference
 
 This reference is generated from the validated, versioned command manifest. Availability is evaluated at runtime; a listed command may still require authentication, a hosted capability, or local tooling.
@@ -398,6 +398,24 @@ Permission: `network` · Availability: `runtime-dependent` · Telemetry: `slash.
 manage the declared loopback development preview
 
 Permission: `local-write` · Availability: `runtime-dependent` · Telemetry: `slash.preview` · Requires: `aether.local-preview`
+
+#### `/permissions ask|edits|auto|reset`
+
+show or change when tool calls ask first
+
+Permission: `local-write` · Availability: `runtime-dependent` · Telemetry: `slash.permissions`
+
+#### `/new`
+
+start a new local chat
+
+Permission: `local-write` · Availability: `runtime-dependent` · Telemetry: `slash.new`
+
+#### `/resume list|<id>`
+
+continue a saved local chat
+
+Permission: `read-only` · Availability: `runtime-dependent` · Telemetry: `slash.resume`
 
 #### `/clear`
 

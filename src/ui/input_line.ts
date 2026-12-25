@@ -88,10 +88,11 @@ export class InputBuffer {
     this.draft = null;
     this.endRecoveryScope();
   }
-  /** A bracketed-paste block: inserted verbatim (newlines kept) at the cursor. */
+  /** A pasted block, inserted at the cursor as one undoable edit. Terminals and
+   * tmux send line ends as CR; they are newlines here. */
   paste(block: string): void {
     this.breakTyping();
-    this.insertText(block, false);
+    this.insertText(block.replace(/\r\n?/g, "\n"), false);
   }
   backspace(): void {
     if (this.cursor > 0) {

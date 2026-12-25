@@ -18,8 +18,12 @@ import type { BrainEvent } from "./brain_protocol.js";
 import { TOOL_DEFINITIONS } from "./tool_registry.js";
 import { TOOLS, type ToolName } from "./brain_protocol.js";
 import type { ToolResult } from "./tool_executor.js";
+import { ASSUMED_CONTEXT_TOKENS, estimateTokens, fitContext } from "./local_conversation.js";
 import {
+  DEFAULT_OLLAMA_MODEL,
+  loadedContextLength,
   ollamaChat,
+  type ChatDelta,
   type ChatMessage,
   type ChatReply,
   type ToolCall,
@@ -29,7 +33,7 @@ import {
 // The chat seam — overridable in tests with a scripted fake (no real socket).
 export type OllamaChatFn = (
   messages: readonly ChatMessage[],
-  opts?: { readonly host?: string; readonly model?: string; readonly tools?: readonly ToolSchema[] },
+  opts?: { readonly host?: string; readonly model?: string; readonly tools?: readonly ToolSchema[]; readonly signal?: AbortSignal; readonly onDelta?: (delta: ChatDelta) => void },
 ) => Promise<ChatReply>;
 
 export interface OllamaBrainOptions {
@@ -43,6 +47,14 @@ export interface OllamaBrainOptions {
   tools?: readonly ToolName[];
   /** Test seam: inject a fake chat. Production omits it and uses ollamaChat. */
   chat?: OllamaChatFn;
+  /** Earlier turns of this conversation, placed before the new task. */
+  history?: readonly ChatMessage[];
+  /** Reply text and reasoning as they stream in. Presentation only. */
+  onDelta?: (delta: ChatDelta) => void;
+  /** Context window in tokens. Default: ask Ollama what the model loaded with. */
+  contextTokens?: number;
+  /** Older material was trimmed so the request fits the context window. */
+  onTrim?: (trimmed: { outputs: number; turns: number }) => void;
 }
 
 const DEFAULT_MAX_TURNS = 24;
@@ -90,6 +102,10 @@ export class OllamaBrain implements Brain {
   // Ollama may reuse response-local IDs (including synthesized call-1) on
   // later replies. The host deduplicates IDs for the whole run.
   private nextCallId = 0;
+  private readonly cancel = new AbortController();
+  private messages: ChatMessage[] = [];
+  private taskMessage: ChatMessage | null = null;
+  private lastUsage: { context: number; limit: number | null } | null = null;
 
   constructor(opts: OllamaBrainOptions = {}) {
     this.opts = opts;
@@ -151,8 +167,26 @@ export class OllamaBrain implements Brain {
     return this.round;
   }
 
+  /** Messages of this run after its task, for the next turn's history. */
+  transcript(): readonly ChatMessage[] {
+    const start = this.taskMessage ? this.messages.indexOf(this.taskMessage) : -1;
+    return start < 0 ? [] : this.messages.slice(start + 1);
+  }
+
+  /** Earlier turns as this run left them, after any trimming. */
+  trimmedHistory(): readonly ChatMessage[] {
+    const end = this.taskMessage ? this.messages.indexOf(this.taskMessage) : -1;
+    return end < 0 ? this.opts.history ?? [] : this.messages.slice(1, end);
+  }
+
+  /** Tokens in the last request and reply, against the model's window. */
+  contextUsage(): { context: number; limit: number | null } | null { return this.lastUsage; }
+
   close(): void {
     this.aborted = true;
+    // Without this Ollama keeps generating a reply nobody reads, and the next
+    // message waits behind it.
+    this.cancel.abort();
     this.running = false;
     this.paused = false;
     for (const resume of this.pauseWaiters) resume();
@@ -203,10 +237,17 @@ export class OllamaBrain implements Brain {
     const maxTurns = this.opts.maxTurns ?? DEFAULT_MAX_TURNS;
     const tools = this.opts.tools ?? TOOLS;
     const schemas = this.opts.tools ? ollamaToolSchemas(tools) : TOOL_SCHEMAS;
-    const messages: ChatMessage[] = [
+    this.taskMessage = { role: "user", content: task.text };
+    const messages: ChatMessage[] = this.messages = [
       { role: "system", content: systemPersona(tools) },
-      { role: "user", content: task.text },
+      ...(this.opts.history ?? []),
+      this.taskMessage,
     ];
+    const schemaTokens = estimateTokens(JSON.stringify(schemas));
+    let contextTokens = this.opts.contextTokens ?? null;
+    const detectContext = async (): Promise<void> => {
+      if (contextTokens === null && !this.opts.chat) contextTokens = await loadedContextLength(model ?? DEFAULT_OLLAMA_MODEL, this.opts.host);
+    };
 
     let reason = "";
     let ok = true;
@@ -225,14 +266,30 @@ export class OllamaBrain implements Brain {
           break;
         }
         this.applySteers(messages);
+        await detectContext();
+        if (this.aborted) {
+          reason = "aborted";
+          ok = false;
+          break;
+        }
+        const trimmed = fitContext(messages, this.taskMessage, (contextTokens ?? ASSUMED_CONTEXT_TOKENS) - schemaTokens);
+        if (trimmed) { try { this.opts.onTrim?.(trimmed); } catch { /* presentation cannot stop the run */ } }
         let reply: ChatReply;
         try {
           reply = await this.chat(messages, {
             ...(model ? { model } : {}),
             ...(this.opts.host ? { host: this.opts.host } : {}),
             tools: schemas,
+            signal: this.cancel.signal,
+            ...(this.opts.onDelta ? { onDelta: this.opts.onDelta } : {}),
           });
+          if (reply.usage) this.lastUsage = { context: reply.usage.prompt + reply.usage.completion, limit: contextTokens };
         } catch (err) {
+          if (this.aborted) {
+            reason = "aborted";
+            ok = false;
+            break;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           this.queue.push({ type: "error", msg });
           ok = false;
@@ -276,6 +333,7 @@ export class OllamaBrain implements Brain {
         if (calls.length === 0) {
           // No tool call -> this is the final answer. Surface it and finish.
           result = (reply.content || "").trim() || "done";
+          messages.push({ role: "assistant", content: result });
           this.queue.push({ type: "monologue", text: result, depth: 0 });
           ok = true;
           reason = "";
@@ -317,6 +375,8 @@ export class OllamaBrain implements Brain {
           ok = false;
           reason = "max-turns";
           result = "stopped: reached the turn budget without a final answer.";
+          // The work so far is kept, so a chat can simply carry on.
+          messages.push({ role: "assistant", content: result });
         }
       }
     } finally {
@@ -345,7 +405,7 @@ export class OllamaBrain implements Brain {
 /** Default production chat seam — the real Ollama client. */
 async function defaultChat(
   messages: readonly ChatMessage[],
-  opts?: { readonly host?: string; readonly model?: string; readonly tools?: readonly ToolSchema[] },
+  opts?: { readonly host?: string; readonly model?: string; readonly tools?: readonly ToolSchema[]; readonly signal?: AbortSignal; readonly onDelta?: (delta: ChatDelta) => void },
 ): Promise<ChatReply> {
   return ollamaChat(messages, opts ?? {});
 }

@@ -57,7 +57,9 @@ import { parseRepoSpec, ensureLocalClone, type RepoSpec } from "../core/repo.js"
 import { chooseBackend, chooseLocalBrain } from "../core/backend.js";
 import { ModelTextProgress } from "../core/model_text_progress.js";
 import { ModelOutputBudget } from "../core/model_output_budget.js";
-import { bindToolApprovalVerdict, deniedToolResult, prepareToolApproval, requestToolApproval, terminalSafeReview, type ToolApprovalVerdict } from "../core/tool_approval.js";
+import { bindToolApprovalVerdict, deniedToolResult, prepareToolApproval, requestToolApproval, terminalSafeReview, type ToolApprovalPrompt, type ToolApprovalVerdict } from "../core/tool_approval.js";
+import { ApprovalSession } from "../core/approval_policy.js";
+import { DEFAULT_LOCAL_SILENCE_MS, untilAborted } from "../core/turn_deadline.js";
 import { openRunSession, refusalToolResult } from "../core/skills/run_session.js";
 import type { SessionContext } from "../core/session_resume.js";
 import type { SkillSessionProvenance } from "../core/skills/skill_session.js";
@@ -1107,7 +1109,8 @@ export async function cmdCode(
     checkCommand: opts.capability === "planning" ? null : opts.testCmd ?? null,
   };
   await opts.runObserver?.started(correlation);
-  const progressTimeoutMs = codeMeaningfulProgressTimeoutMs();
+  const progressTimeoutMs = brainKind === "local" && !process.env[CODE_MEANINGFUL_PROGRESS_TIMEOUT_ENV]?.trim()
+    ? DEFAULT_LOCAL_SILENCE_MS : codeMeaningfulProgressTimeoutMs();
 
   const interactive = Boolean(opts.interactive) && Boolean(process.stdin.isTTY);
   const hostRefusals: string[] = [];
@@ -1121,6 +1124,10 @@ export async function cmdCode(
   };
   let confirmToolReview = ctx.confirm;
   let confirmToolFeedback = ctx.approvalFeedback;
+  let chooseToolApproval = ctx.approveTool ? (request: ToolApprovalPrompt) => ctx.approveTool!(request, commandAbort.signal) : undefined;
+  // Saved rules belong to the project, not to the worktree this run may use.
+  const approvals = new ApprovalSession(cwd, undefined, ctx.flags.cwd);
+  let noteAutoApproval = (line: string): void => { if (!ctx.flags.json && !opts.quiet) process.stderr.write(line + "\n"); };
 
   // Permission gate: every brain-emitted mutating/shell tool call is approved
   // here before the host runs it. Honors the configured permission mode + auto-
@@ -1135,7 +1142,7 @@ export async function cmdCode(
     let patchPreview: string | undefined;
     if (name === "patch_file") {
       const preview = exec.previewPatch(args);
-      process.stderr.write(terminalSafeReview(preview.output) + "\n");
+      if (preview.exitCode !== 0 || ctx.flags.yes || ctx.cfg.permissionMode === "skip" || (ctx.cfg.permissionMode === "auto" && ctx.cfg.autoApply)) process.stderr.write(terminalSafeReview(preview.output) + "\n");
       if (preview.exitCode !== 0) return { callId: id, approved: true }; // executor returns the same conflict to the brain
       patchPreview = preview.output;
     }
@@ -1145,6 +1152,9 @@ export async function cmdCode(
       permissionMode: ctx.cfg.permissionMode, autoApply: ctx.cfg.autoApply,
       yes: ctx.flags.yes, isTty: Boolean(process.stdin.isTTY),
       shellCwd: exec.shellCwd, fileRoot: cwd, confirm: confirmToolReview,
+      ...(chooseToolApproval ? { choose: chooseToolApproval, session: approvals } : {}),
+      onAutoApprove: (reason) => noteAutoApproval(
+        `${patchPreview ? terminalSafeReview(patchPreview) + "\n" : ""}  ✓ ${name}: ${reason}`),
       ...(confirmToolFeedback ? { feedback: () => confirmToolFeedback!(commandAbort.signal) } : {}),
       patchPreview,
       onDeny: () => process.stderr.write(
@@ -1194,6 +1204,15 @@ export async function cmdCode(
       try { return await ctx.confirm(review); }
       finally { resume(); }
     };
+    noteAutoApproval = (line) => { for (const row of line.split("\n")) sr.log(row); };
+    if (chooseToolApproval) {
+      const choose = chooseToolApproval;
+      chooseToolApproval = async (request) => {
+        const resume = sr.pauseForPrompt();
+        try { return await choose(request); }
+        finally { resume(); }
+      };
+    }
     if (confirmToolFeedback) {
       const requestFeedback = confirmToolFeedback;
       confirmToolFeedback = async (signal) => {
@@ -1642,16 +1661,15 @@ export async function hostLoop(
             break;
           }
           const approvalContext = exec.shellContext;
-          const gateDecision = gate
-            ? await boundedCodeOperation(
-                () => gate({ id: ev.id, name: ev.name, args: prepared.args }),
-                timeoutMs,
-                lastMeaningfulAt,
-                signal,
-                segmentTimeoutMs,
-                modelSegmentStartedAt,
-              )
-            : true;
+          let gateDecision: ToolApprovalVerdict | boolean = true;
+          if (gate) {
+            // A person deciding is not a stalled model: no clock runs here.
+            const askedAt = Date.now();
+            gateDecision = await untilAborted(() => gate({ id: ev.id, name: ev.name, args: prepared.args }), signal);
+            const waited = Date.now() - askedAt;
+            lastMeaningfulAt += waited;
+            modelSegmentStartedAt += waited;
+          }
           const approval = bindToolApprovalVerdict(ev.id, gateDecision);
           if (!approval.approved) {
             deliver(deniedToolResult(ev.name, approval), "approval");

@@ -52,9 +52,11 @@ tools. Online account-agent and ATS chats remain separate surfaces.
 - Quoting and pipelines follow the active shell's native syntax. stdin belongs
   to the host protocol; noninteractive `!` commands do not own it. For input-driven programs on Linux, use the
   [interactive terminal](#interactive-linux-terminal).
-- Commands show user/model origin, shell profile, session ID, command ID, real cwd, state,
-  bounded output and exit code. The prompt shows cwd (and lost state). Model
-  approvals show both shell cwd and the independent file-tool workspace root.
+- Your own commands show origin, shell profile, session ID, command ID, real cwd, state,
+  bounded output and exit code. On a terminal, model commands show the command, its
+  exit code and the last output lines; pipes keep the full receipt. The prompt shows a
+  shortened cwd (and lost state). Model approvals show the full shell cwd, and the
+  file-tool workspace root when it differs.
 - `!` submissions made while a model turn is busy retain their shell type and
   wait until that turn completes. All local tools share a FIFO execution slot.
   Ctrl+C cancels the active command/turn and discards its queued follow-ups;
@@ -63,6 +65,47 @@ tools. Online account-agent and ATS chats remain separate surfaces.
   `/shell-result` explicitly shares up to 8 KiB of the latest user result as
   untrusted data. Reset clears that result.
   Ordinary chat history still honors `AETHER_NO_HISTORY=1`.
+
+## Approvals
+
+A model call that edits a file or runs a command asks first. One key answers:
+
+| Key | Effect |
+|---|---|
+| `y` | Run this call once |
+| `a` | Run it, and stop asking for the same kind this session (`npm test …`, file edits) |
+| `w` | The same, saved for this workspace |
+| `n`, Esc | Decline, with an optional instruction for the model |
+
+Keys count only after a short pause in typing, and pasted text never answers.
+The time you take to decide does not count against the turn.
+
+Commands that only read inside the workspace (`ls`, `cat`, `rg`, `git status`,
+`git diff`, …) run without asking, like the `read_file` tool. A command that
+leaves the workspace, uses expansion or redirects to a file always asks.
+
+Shift+Tab or `/permissions` switches the session mode: `ask` (default), `edits`
+(file edits run) or `auto` (edits and commands run). Deleting, pushing, `sudo`,
+network fetches and similar commands ask every time in all three modes, and so do
+edits inside `.git`. That list catches honest mistakes; it is not a sandbox. Only
+`permissionMode skip` and `--yes` turn approvals off.
+
+Saved rules live in `approvals.json` in the Aether config directory, never in the
+repository. `/permissions` lists them and `/permissions reset` clears them.
+
+## Local chat memory
+
+A local chat sends its earlier turns with each message, including turns that
+failed or were stopped. When they no longer fit the model's context window the
+oldest tool output goes first, then the oldest turns, and the console says so.
+
+Chats are saved per workspace in `~/.aether-agent/chats` (last 20, owner-only
+files, common secret patterns redacted). They hold what the model saw, including
+file contents and command output. `/resume` continues the last one, `/resume list`
+shows them, and `/new` starts over. `AETHER_NO_HISTORY=1` turns saving off.
+
+Ctrl+V reads the desktop clipboard through `wl-paste`, `xclip`, `xsel`, `pbpaste`,
+PowerShell or the tmux buffer. The terminal's own paste shortcut always works.
 
 ## Queued input
 

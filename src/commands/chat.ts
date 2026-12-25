@@ -100,6 +100,11 @@ import type { StreamFrame } from "../core/stream.js";
 import type { BrainEvent, ToolName } from "../core/brain_protocol.js";
 import { ConsoleTaskContinuation, accountFingerprint, consoleWorkspaceState, observedWorkspaceChanges, type ModelTarget, type ObservedTool } from "./model_continuation.js";
 import { parseOneTurnSkill } from "./one_turn_skill.js";
+import { APPROVAL_MODE_HELP, APPROVAL_MODES, ApprovalSession, type ApprovalMode } from "../core/approval_policy.js";
+import { clipboardHint, readClipboard } from "../core/clipboard.js";
+import { LocalConversation, chatsDir, type SavedChatSummary } from "../core/local_conversation.js";
+import { DEFAULT_LOCAL_SILENCE_MS, TurnDeadline, untilAborted } from "../core/turn_deadline.js";
+import { LiveReply, formatSeconds, formatTokens, toolLine, toolResultLines } from "../ui/live_turn.js";
 
 // Key decoding lives in ui/keys.ts (shared with pickers/viewers); re-exported
 // here so existing imports keep working.
@@ -129,16 +134,26 @@ export interface TurnSkillOptions {
   onToolResult?: (tool: ObservedTool) => void;
   /** Console /steer routing for this turn (#283). Never serialized to Cloud. */
   steer?: SteerChannel;
+  /** Local chat memory across turns; hosted chat keeps its own server-side. */
+  conversation?: LocalConversation;
 }
 
 /** Why a hosted chat turn only takes steering for the next turn (#283). */
 export const HOSTED_STEER_DEFERRED = "this hosted chat route has no live control acknowledgement";
 
 export const DEFAULT_CHAT_TURN_DEADLINE_MS = 30 * 60_000;
+/** A local model on a CPU can work for hours without being stuck. */
+export const DEFAULT_LOCAL_TURN_DEADLINE_MS = 4 * 60 * 60_000;
+export function localSilenceMs(env: Readonly<Record<string, string | undefined>> = process.env): number {
+  return env["AETHER_STREAM_TIMEOUT_MS"]?.trim() ? defaultStreamTimeoutMs() : DEFAULT_LOCAL_SILENCE_MS;
+}
+/** Tool rounds in one local chat turn. The chat remembers the work, so a turn
+ * that reaches this can simply be continued. */
+const LOCAL_CHAT_MAX_ROUNDS = 60;
 /** A positive override is useful for tests and operators; 0 cannot disable it. */
-export function chatTurnDeadlineMs(env: Readonly<Record<string, string | undefined>> = process.env): number {
+export function chatTurnDeadlineMs(env: Readonly<Record<string, string | undefined>> = process.env, fallback = DEFAULT_CHAT_TURN_DEADLINE_MS): number {
   const parsed = Number(env["AETHER_CHAT_TURN_DEADLINE_MS"]);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.max(1, Math.floor(parsed)) : DEFAULT_CHAT_TURN_DEADLINE_MS;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.max(1, Math.floor(parsed)) : fallback;
 }
 
 export class ChatTurnError extends Error {
@@ -317,7 +332,7 @@ function boundedLocalOperation<T>(
   work: () => T | PromiseLike<T>,
   signal: AbortSignal,
   timeoutMs: number,
-  lastMeaningfulAt: number,
+  lastMeaningfulAt: () => number,
   onTimeout: (error: MeaningfulProgressTimeoutError) => void,
 ): Promise<T> {
   const pending = Promise.resolve().then(work);
@@ -326,8 +341,8 @@ function boundedLocalOperation<T>(
     return Promise.reject(signalReason(signal));
   }
   if (timeoutMs <= 0) return pending;
-  const remaining = timeoutMs - (Date.now() - lastMeaningfulAt);
-  if (remaining <= 0) {
+  const remaining = (): number => timeoutMs - (Date.now() - lastMeaningfulAt());
+  if (remaining() <= 0) {
     const error = new MeaningfulProgressTimeoutError(timeoutMs);
     onTimeout(error);
     pending.catch(() => {});
@@ -343,12 +358,14 @@ function boundedLocalOperation<T>(
       fn(value as never);
     };
     const onAbort = (): void => finish(reject, signalReason(signal));
-    const timer = setTimeout(() => {
+    const expire = (): void => {
       if (settled) return;
+      if (remaining() > 0) { timer = setTimeout(expire, remaining()); return; } // tokens arrived meanwhile
       const error = new MeaningfulProgressTimeoutError(timeoutMs);
       onTimeout(error);
       finish(reject, error);
-    }, Math.max(1, remaining));
+    };
+    let timer = setTimeout(expire, Math.max(1, remaining()));
     signal.addEventListener("abort", onAbort, { once: true });
     pending.then(
       (value) => finish(resolve as (value: never) => void, value),
@@ -475,10 +492,10 @@ export async function runTurn(
   const forwardAbort = (): void => boundedSignal.abort(signal?.reason ?? new DOMException("turn cancelled", "AbortError"));
   if (signal?.aborted) forwardAbort();
   else signal?.addEventListener("abort", forwardAbort, { once: true });
-  const deadlineMs = chatTurnDeadlineMs();
+  const backend = await resolveBackend(ctx);
+  const deadlineMs = backend === "local" ? chatTurnDeadlineMs(process.env, DEFAULT_LOCAL_TURN_DEADLINE_MS) : chatTurnDeadlineMs();
   const deadlineAt = Date.now() + deadlineMs;
-  const deadline = setTimeout(() => boundedSignal.abort(new TurnDeadlineError(deadlineMs)), deadlineMs);
-  deadline.unref?.();
+  const deadline = new TurnDeadline(deadlineMs, () => boundedSignal.abort(new TurnDeadlineError(deadlineMs)));
   const preflightPulse = new ThinkingPulse({
     enabled: Boolean(process.stderr.isTTY) && !ctx.flags.json && process.env["AETHER_NO_ANIM"] !== "1",
     write: (s) => process.stderr.write(errTheme.dim(s)),
@@ -486,7 +503,6 @@ export async function runTurn(
   });
   preflightPulse.start();
   try {
-    const backend = await resolveBackend(ctx);
     if (skillOpts.capability === "planning" && backend === "cloud") {
       throw new ChatTurnError("planning requires host-executed tools; this cloud chat route runs tools on the server. Use `aether agent --planning` or `aether agent --local --planning`.", undefined, false);
     }
@@ -551,7 +567,7 @@ export async function runTurn(
       getRegistry().markLocalUnmetered();
       // The signal used to be dropped here, so the REPL Ctrl+C controller could
       // not reach a local turn at all: the abort fired and nothing observed it.
-      return await runLocalTurn(ctx, brief, boundedSignal.signal, { lifecycle, onPulsePaint, deadlineAt, capability: skillOpts.capability, advertisedTools: run.effectiveTools as readonly ToolName[], ...(skillOpts.exec ? { exec: skillOpts.exec } : {}), ...(skillOpts.onToolResult ? { onToolResult: skillOpts.onToolResult } : {}), ...(skillOpts.steer ? { steer: skillOpts.steer } : {}) }, run.guard);
+      return await runLocalTurn(ctx, brief, boundedSignal.signal, { lifecycle, onPulsePaint, deadline, userText: prompt, ...(skillOpts.conversation ? { conversation: skillOpts.conversation } : {}), capability: skillOpts.capability, advertisedTools: run.effectiveTools as readonly ToolName[], ...(skillOpts.exec ? { exec: skillOpts.exec } : {}), ...(skillOpts.onToolResult ? { onToolResult: skillOpts.onToolResult } : {}), ...(skillOpts.steer ? { steer: skillOpts.steer } : {}) }, run.guard);
     }
     // /agent/chat/stream exposes no control acknowledgement, so a steer typed
     // during this turn is kept for the next one rather than reported as live.
@@ -576,7 +592,7 @@ export async function runTurn(
     if (err instanceof ChatTurnError) throw err.outcome ? err : new ChatTurnError(err.message, outcome, err.rendered);
     throw attachTurnOutcome(err, outcome);
   } finally {
-    clearTimeout(deadline);
+    deadline.clear();
     signal?.removeEventListener("abort", forwardAbort);
     preflightPulse.stop();
   }
@@ -838,8 +854,14 @@ export interface LocalTurnDeps {
   meaningfulProgressTimeoutMs?: number;
   /** Per-model-segment output cap for embedders and focused tests. */
   modelOutputLimitBytes?: number;
-  /** Shared absolute deadline when called through runTurn. */
+  /** Shared deadline when called through runTurn; it pauses during approvals. */
+  deadline?: TurnDeadline;
+  /** Absolute deadline (epoch ms) for an embedder without a shared one. */
   deadlineAt?: number;
+  /** Earlier turns to send with this one, and where this one is remembered. */
+  conversation?: LocalConversation;
+  /** What the user typed, without the rules and skills composed around it. */
+  userText?: string;
   /** Repeated-failure budget (#285). Default: one per turn, bound to the
    * workspace. `false` disables it for a deliberate embed. */
   failureBudget?: ToolFailureBudget | false;
@@ -866,7 +888,33 @@ export async function runLocalTurn(
   const model = resolveLocalModel(ctx.flags.model, ctx.cfg.localModel ?? "", {
     allowBareExplicit: ctx.flags.local === true,
   });
-  const brain = deps.brain ?? new OllamaBrain({ model, ...(deps.advertisedTools ? { tools: deps.advertisedTools } : {}) });
+  const interactive = Boolean(process.stdout.isTTY) && !ctx.flags.json && process.env["AETHER_NO_ANIM"] !== "1";
+  const startedAt = Date.now();
+  let streamedTokens = 0;
+  let segmentAt = startedAt;
+  let partialAnswer = ""; // text of the reply in flight, kept if it is cut off
+  const ollama = deps.brain ? null : new OllamaBrain({
+    model, maxTurns: LOCAL_CHAT_MAX_ROUNDS,
+    ...(deps.advertisedTools ? { tools: deps.advertisedTools } : {}),
+    ...(deps.conversation ? { history: deps.conversation.history } : {}),
+    onDelta: ({ text, reasoning }) => {
+      if (controller.signal.aborted) return;
+      if (streamedTokens++ === 0) segmentAt = Date.now();
+      if (deltaProgress.meaningful(text + reasoning)) lastMeaningfulAt = Date.now();
+      try { modelOutput.add(text + reasoning); } catch (error) { controller.abort(error); return; }
+      partialAnswer += text;
+      if (interactive && text) reply.delta(text);
+    },
+    onTrim: ({ outputs, turns }) => {
+      if (ctx.flags.json) return;
+      pulse.stop();
+      const parts = [outputs ? `${outputs} older tool output${outputs === 1 ? "" : "s"}` : "", turns ? `${turns} oldest turn${turns === 1 ? "" : "s"}` : ""].filter(Boolean);
+      process.stderr.write(errTheme.dim(`  · trimmed ${parts.join(" and ")} to fit the model's context\n`));
+      pulse.start();
+    },
+  });
+  const brain: Brain = deps.brain ?? ollama!;
+  const deltaProgress = new ModelTextProgress();
   const exec = deps.exec ?? new ToolExecutor(cwd);
   const seenCallIds = new Set<string>();
   const controller = new AbortController();
@@ -875,21 +923,36 @@ export async function runLocalTurn(
     enabled: Boolean(process.stderr.isTTY) && !ctx.flags.json && process.env["AETHER_NO_ANIM"] !== "1",
     write: (s) => process.stderr.write(errTheme.dim(s)),
     onPaint: deps.onPulsePaint,
+    detail: () => {
+      if (streamedTokens < 2) return "";
+      const seconds = (Date.now() - segmentAt) / 1_000;
+      return `${formatTokens(streamedTokens)} tokens${seconds >= 1 ? ` · ${(streamedTokens / seconds).toFixed(streamedTokens / seconds < 10 ? 1 : 0)}/s` : ""}`;
+    },
   });
+  const reply = new LiveReply((text) => process.stdout.write(text), () => pulse.stop());
+  const approvals = ctx.approvals ?? (ctx.approveTool ? new ApprovalSession(cwd) : undefined);
   const approveTool = async (callId: string, name: string, args: Record<string, unknown>): Promise<ToolApprovalVerdict> => {
     let patchPreview: string | undefined;
     if (name === "patch_file" && exec.previewPatch) {
       const preview = exec.previewPatch(args);
-      process.stderr.write(terminalSafeReview(preview.output) + "\n");
-      if (preview.exitCode !== 0) return { callId, approved: true };
+      if (preview.exitCode !== 0) {
+        process.stderr.write(terminalSafeReview(preview.output) + "\n");
+        return { callId, approved: true }; // the executor returns the same conflict to the model
+      }
       patchPreview = preview.output;
     }
+    const showPreview = (): void => { if (patchPreview) process.stderr.write(terminalSafeReview(patchPreview) + "\n"); };
+    if (ctx.flags.yes || ctx.cfg.permissionMode === "skip" || (ctx.cfg.permissionMode === "auto" && ctx.cfg.autoApply)) showPreview();
     return requestToolApproval({
       callId,
       name, args: args as Record<string, string | number>,
       permissionMode: ctx.cfg.permissionMode, autoApply: ctx.cfg.autoApply,
       yes: ctx.flags.yes, isTty: Boolean(process.stdin.isTTY),
-      shellCwd: exec.shellCwd ?? cwd, fileRoot: cwd, confirm: ctx.confirm,
+      shellCwd: exec.shellCwd ?? cwd, fileRoot: cwd,
+      confirm: (review) => ctx.confirm(review, controller.signal),
+      ...(ctx.approveTool ? { choose: (request) => ctx.approveTool!(request, controller.signal) } : {}),
+      ...(approvals ? { session: approvals } : {}),
+      onAutoApprove: (reason) => { showPreview(); if (!ctx.flags.json) process.stderr.write(errTheme.dim(`  ✓ ${reason}\n`)); },
       ...(ctx.approvalFeedback ? { feedback: () => ctx.approvalFeedback!(controller.signal) } : {}),
       patchPreview,
       onDeny: () => process.stderr.write(`blocked ${name}: confirmation required; use --yes or permissionMode skip\n`),
@@ -905,7 +968,7 @@ export async function runLocalTurn(
   };
   let partialOutput = false;
   let terminalError: ChatTurnError | null = null;
-  const timeoutMs = deps.meaningfulProgressTimeoutMs ?? defaultStreamTimeoutMs();
+  const timeoutMs = deps.meaningfulProgressTimeoutMs ?? localSilenceMs();
   const forwardAbort = (): void => controller.abort(signal?.reason ?? new DOMException("turn cancelled", "AbortError"));
   const closeBrain = (): void => {
     try { brain.close(); } catch { /* cleanup cannot replace the primary outcome */ }
@@ -917,8 +980,8 @@ export async function runLocalTurn(
   const progress = new LocalBrainProgressTracker();
   const failures = deps.failureBudget === false ? null : (deps.failureBudget ?? defaultToolFailureBudget(cwd, exec));
   const modelOutput = new ModelOutputBudget(deps.modelOutputLimitBytes);
-  const deadlineMs = chatTurnDeadlineMs();
-  const deadlineAt = deps.deadlineAt ?? Date.now() + deadlineMs;
+  const deadlineMs = chatTurnDeadlineMs(process.env, DEFAULT_LOCAL_TURN_DEADLINE_MS);
+  const deadline = deps.deadline ?? new TurnDeadline(deps.deadlineAt === undefined ? deadlineMs : deps.deadlineAt - Date.now(), () => controller.abort(new TurnDeadlineError(deadlineMs)));
   let lastMeaningfulAt = Date.now();
   let iterator: AsyncIterator<BrainEvent> | null = null;
   const timeout = (error: MeaningfulProgressTimeoutError): void => {
@@ -933,17 +996,24 @@ export async function runLocalTurn(
         () => iterator!.next(),
         controller.signal,
         timeoutMs,
-        lastMeaningfulAt,
+        () => lastMeaningfulAt,
         timeout,
       );
       if (next.done) break;
       const ev = next.value;
-      if (Date.now() >= deadlineAt) throw new TurnDeadlineError(deadlineMs);
-      if (ev.type === "monologue") modelOutput.add(ev.text);
+      if (deadline.expired) throw new TurnDeadlineError(deadlineMs);
+      if (ev.type === "monologue" && !streamedTokens) modelOutput.add(ev.text);
       pulse.stop();
+      const alreadyShown = interactive && reply.end();
+      streamedTokens = 0;
+      partialAnswer = "";
       if (progress.meaningful(ev)) lastMeaningfulAt = Date.now();
       if (ev.type === "done") {
-        renderer.event(ev);
+        if (interactive && ev.ok) {
+          const usage = ollama?.contextUsage();
+          const context = usage ? ` · context ${formatTokens(usage.context)}${usage.limit ? ` of ${formatTokens(usage.limit)}` : ""}` : "";
+          process.stdout.write(theme.dim(`✓ ${formatSeconds(Date.now() - startedAt)}${context}`) + "\n");
+        } else renderer.event(ev);
         lifecycle.transition("completing");
         if (ev.ok) {
           lifecycle.finalize("succeeded", {
@@ -968,7 +1038,9 @@ export async function runLocalTurn(
         if (seenCallIds.has(ev.id)) continue; // one result and no second execution for one call ID
         seenCallIds.add(ev.id);
         noteWaitingForTool(lifecycle);
-        renderer.event(ev);
+        if (interactive) process.stdout.write(toolLine(ev.name, ev.args));
+        else renderer.event(ev);
+        let toolStartedAt = Date.now();
         // Same ordering as hostLoop (commands/code.ts): the skill narrowing is
         // checked first and refuses without executing or prompting; the
         // operator gate then decides about whatever survived. A skill can only
@@ -983,6 +1055,7 @@ export async function runLocalTurn(
             ...(typeof ev.args["path"] === "string" ? { path: ev.args["path"] } : {}),
             exitCode: result.exitCode,
           });
+          if (interactive) process.stdout.write(toolResultLines(ev.name, result.output, result.exitCode, Date.now() - toolStartedAt, process.stdout.columns ?? 80));
           if (origin) failures?.record(key, call, result, origin);
           const note = origin ? failures?.repeatNote(key) : null;
           brain.sendToolResult(ev.id, note && result.exitCode !== 0 ? { ...result, output: `${result.output}\n${note}` } : result);
@@ -1042,13 +1115,12 @@ export async function runLocalTurn(
             continue;
           }
           const approvalContext = exec.shellContext;
-          const approval = bindToolApprovalVerdict(ev.id, await boundedLocalOperation(
-            () => approveTool(ev.id, ev.name, prepared.args),
-            controller.signal,
-            timeoutMs,
-            lastMeaningfulAt,
-            timeout,
-          ));
+          // A person deciding is not a stalled model: both clocks stand still.
+          deadline.pause();
+          let decided: ToolApprovalVerdict;
+          try { decided = await untilAborted(() => approveTool(ev.id, ev.name, prepared.args), controller.signal); }
+          finally { deadline.resume(); lastMeaningfulAt = toolStartedAt = Date.now(); }
+          const approval = bindToolApprovalVerdict(ev.id, decided);
           const execute = (): Promise<ToolResult> => {
             const remaining = timeoutMs > 0
               ? Math.max(1, timeoutMs - (Date.now() - lastMeaningfulAt))
@@ -1063,7 +1135,7 @@ export async function runLocalTurn(
               () => exec.executeAsync(ev.name, prepared.args, toolOptions),
               controller.signal,
               timeoutMs,
-              lastMeaningfulAt,
+              () => lastMeaningfulAt,
               timeout,
             );
           };
@@ -1090,7 +1162,9 @@ export async function runLocalTurn(
       }
       noteStreamingActivity(lifecycle);
       partialOutput = true;
-      renderer.event(ev);
+      if (alreadyShown) continue;
+      if (interactive && ev.type === "monologue" && ev.depth === 0) reply.print(ev.text);
+      else renderer.event(ev);
     }
   } catch (err) {
     const outcome = finalizeThrownTurn(lifecycle, err, ctx.cfg.baseUrl, partialOutput);
@@ -1098,9 +1172,16 @@ export async function runLocalTurn(
     throw err;
   } finally {
     pulse.stop();
+    if (interactive) reply.end();
+    if (!deps.deadline) deadline.clear();
     signal?.removeEventListener("abort", forwardAbort);
     controller.signal.removeEventListener("abort", onAbort);
     closeBrain();
+    if (ollama && deps.conversation) {
+      deps.conversation.record(deps.userText ?? prompt, ollama.trimmedHistory(),
+        partialAnswer.trim() ? [...ollama.transcript(), { role: "assistant", content: `${partialAnswer.trim()}\n[cut off here]` }] : ollama.transcript(),
+        lifecycle.outcome?.state === "succeeded" ? "done" : signal?.aborted ? "interrupted" : "failed", model);
+    }
     if (!deps.exec) exec.close?.();
     // A non-compliant iterator may park forever or throw synchronously from
     // return(). Observe both shapes without replacing the real timeout/error.
@@ -1189,10 +1270,21 @@ export function buildPromptContext(
   return { prompt, steering: null, btwNotes: [] };
 }
 
+function oneLine(text: string, limit: number): string {
+  const line = sanitizeTerm(text).replace(/\s+/g, " ").trim();
+  return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
+}
+
+function describeChat(chat: SavedChatSummary): string {
+  const minutes = Math.max(0, Math.round((Date.now() - chat.savedAt.getTime()) / 60_000));
+  const age = minutes < 1 ? "just now" : minutes < 60 ? `${minutes}m ago` : minutes < 2_880 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1_440)}d ago`;
+  return `"${oneLine(chat.title, 48)}" · ${chat.turns} ${chat.turns === 1 ? "message" : "messages"} · ${age}`;
+}
+
 /** One composer repaint: clear the row, draw the cursor-windowed view, and put
  *  the hardware cursor at the caret's real column. Pure — unit-tested. */
 export function repaintString(prompt: string, value: string, cursor: number, cols: number): string {
-  const v = renderInputView(prompt, value, cursor, cols);
+  const v = renderInputView(prompt, value, cursor, cols || 80); // some ptys report 0
   return "\r\x1b[2K" + v.text + `\x1b[${v.cursorCol}G`;
 }
 
@@ -1313,6 +1405,8 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
   const consoleShell = new ConsoleShell(ctx.flags.cwd, text => consoleWrite(text), ctx.flags.json);
   skillOpts = { ...skillOpts, exec: consoleShell.exec };
   const continuation = new ConsoleTaskContinuation(await consoleContinuationState(ctx));
+  const conversation = new LocalConversation(process.stdin.isTTY ? chatsDir(ctx.flags.cwd) : null);
+  skillOpts = { ...skillOpts, conversation };
   if (!process.stdin.isTTY) return replLines(ctx, skillOpts, consoleShell, process.stdin, authRepair, continuation);
 
   const buf = new InputBuffer();
@@ -1336,14 +1430,28 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
   let searchPriorPicker: SlashPickerState | null = null;
   let pickerPanelLines = 0;
   let pickerSuppressed = false;
+  // Until a question has been on screen for a quiet moment, keys still belong
+  // to the draft being typed. The Enter of an old "y, Enter" habit is dropped.
+  let ignoreEnterUntil = 0;
+  let questionOpen = false;
+  const askInComposer = async <T>(ask: (onArmed: () => void) => Promise<T>): Promise<T> => {
+    buf.endRecoveryScope();
+    questionOpen = true;
+    try { return await ask(() => { approvalOwnsInput = true; }); }
+    finally {
+      questionOpen = false;
+      approvalOwnsInput = false;
+      ignoreEnterUntil = Date.now() + 600;
+    }
+  };
+  const approvals = new ApprovalSession(ctx.flags.cwd);
   const composerCtx: AppContext = {
     ...ctx,
-    confirm: async (question) => {
-      buf.endRecoveryScope();
-      approvalOwnsInput = true;
-      try { return await ctx.confirm(question); }
-      finally { approvalOwnsInput = false; }
-    },
+    approvals,
+    confirm: (question, signal) => askInComposer((onArmed) => ctx.confirm(question, signal, onArmed)),
+    ...(ctx.approveTool ? {
+      approveTool: (request, signal) => askInComposer((onArmed) => ctx.approveTool!(request, signal, onArmed)),
+    } : {}),
     approvalFeedback: async (signal) => {
       buf.endRecoveryScope();
       approvalOwnsInput = true;
@@ -1369,6 +1477,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
     const line = renderHud(reg.hudElements, state, cols);
     if (line) process.stdout.write("\n" + line);
   };
+  const modeTag = (): string => approvals.mode === "ask" ? "" : theme.yellow(`${approvals.mode === "auto" ? "auto-approve" : "auto-edit"} `);
   const repaint = (): void => {
     if (busy) return;
     if (pickerPanelLines) process.stdout.write(viewerClearSequence(pickerPanelLines));
@@ -1383,7 +1492,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
         pickerPanelLines = lines.length;
       }
     }
-    process.stdout.write(repaintString(prompt + consoleShell.prompt(), buf.value, buf.pos, process.stdout.columns ?? 80));
+    process.stdout.write(repaintString(modeTag() + prompt + consoleShell.prompt(), buf.value, buf.pos, process.stdout.columns ?? 80));
   };
   consoleWrite = (text: string): void => {
     if (pickerPanelLines) {
@@ -1402,7 +1511,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
   // followed by re-drawing whatever the user has typed ahead, or their
   // in-progress keystrokes get stomped by the pulse's next `\r\x1b[2K`.
   const redrawInput = (frame: string): void => {
-    process.stdout.write(repaintString(`${frame} ${prompt}${consoleShell.prompt()}`, buf.value, buf.pos, process.stdout.columns ?? 80));
+    process.stdout.write(repaintString(`${frame} ${modeTag()}${prompt}`, buf.value, buf.pos, process.stdout.columns ?? 80));
   };
   process.stdin.setRawMode(true);
   process.stdin.resume();
@@ -1416,10 +1525,58 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
       /* terminal already gone */
     }
   });
+  const localChat = backend === "local";
+  const savedChat = localChat && !ctx.flags.json ? conversation.saved()[0] : undefined;
+  if (savedChat) {
+    process.stdout.write(theme.dim(`Last chat here: ${describeChat(savedChat)}. /resume picks it up.`) + "\n\n");
+  }
   repaint();
+
+  /** /new, /resume and /permissions act on this console only and never reach a
+   * model. Returns false when `line` is something else. */
+  const consoleCommand = (line: string): boolean => {
+    const [name, ...rest] = line.trim().split(/\s+/);
+    const write = (text: string): void => { process.stdout.write(text + "\n"); };
+    if (name === "/permissions") {
+      const option = rest[0] ?? "";
+      if ((APPROVAL_MODES as readonly string[]).includes(option)) approvals.setMode(option as ApprovalMode);
+      else if (option === "reset") {
+        try { approvals.reset(); write("Approval rules cleared; back to asking."); }
+        catch { write("Could not clear the saved approval rules; the approvals file is not writable."); }
+      } else if (option) { write(`usage: /permissions [${APPROVAL_MODES.join("|")}|reset]`); return true; }
+      const rules = approvals.rules();
+      if (ctx.cfg.permissionMode === "skip" || (ctx.cfg.permissionMode === "auto" && ctx.cfg.autoApply)) {
+        write(`Approvals are off: permissionMode is ${ctx.cfg.permissionMode}. aether config set permissionMode ask turns them on.`);
+      } else write(`Approvals: ${approvals.mode} · ${APPROVAL_MODE_HELP[approvals.mode]}. Shift+Tab switches.`);
+      if (rules.session.length) write(`  this session: ${sanitizeTerm(rules.session.join(", "))}`);
+      if (rules.workspace.length) write(`  this workspace: ${sanitizeTerm(rules.workspace.join(", "))}`);
+      return true;
+    }
+    if (name !== "/new" && name !== "/resume") return false;
+    if (busy) { write(`${name} waits for the current turn to finish.`); return true; }
+    if (name === "/new") {
+      conversation.clear();
+      write(localChat ? "New chat. The previous one is still in /resume list." : "Local chat memory cleared. For hosted chat use /auth new.");
+      return true;
+    }
+    const chats = conversation.saved();
+    if (!chats.length) { write("No saved chats for this workspace yet."); return true; }
+    if (rest[0] === "list") {
+      write(chats.map((chat, index) => `  ${index + 1}. ${describeChat(chat)}`).join("\n") + "\n/resume <number> opens one.");
+      return true;
+    }
+    const chosen = chats[(rest[0] ? Number(rest[0]) : 1) - 1];
+    if (!chosen) { write("usage: /resume [list|<number>]"); return true; }
+    if (!conversation.resume(chosen.file)) { write("That chat could not be read."); return true; }
+    const tail = conversation.tail();
+    write(`Resumed: ${describeChat(chosen)}.`);
+    if (tail) write(theme.dim(`  you: ${oneLine(tail.prompt, 80)}\n  model: ${oneLine(tail.answer, 80)}`));
+    return true;
+  };
 
   let pasting = false;
   let pasteAcc = "";
+  let closed = false;
   let carry = ""; // partial escape sequence held across chunk boundaries
   const queue = new ConsoleQueue();
   let runningSlash: string | null = null; // names a running slash command for /queue
@@ -1461,6 +1618,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
       repaint();
     };
     const cleanup = (): void => {
+      closed = true;
       consoleShell.close();
       process.stdout.write("\x1b[?2004l\x1b[?25h"); // paste off + cursor shown
       try {
@@ -1802,6 +1960,13 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
 
     const onSubmit = async (): Promise<void> => {
       const raw = buf.value;
+      if (/^\s*\/(?:permissions|new|resume)(?:\s|$)/.test(raw)) {
+        buf.clear();
+        process.stdout.write("\n");
+        consoleCommand(raw);
+        repaint();
+        return;
+      }
       // Queue management works mid-turn and during a pending switch (whose
       // disposition asks the user to clear entries). It stays out of history:
       // an edit can carry local shell text.
@@ -1949,6 +2114,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
             if (!result.ok) process.stdout.write(`Switch blocked: ${result.reason}.\n`);
             else {
               applyModelTarget(ctx, result.target);
+              conversation.clear(); // the reviewed brief replaces it
               if (switchDraft) { buf.insert(switchDraft); switchDraft = ""; }
               process.stdout.write(command === "continue"
                 ? `Continuing with ${result.target.label}; the reviewed brief will be sent with the next turn. Saved draft stays unsent.\n`
@@ -1960,6 +2126,10 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
         return;
       }
 
+      // The composer row shows only what fits; leave the whole message behind.
+      if (raw.includes("\n") || visibleWidth(prompt + consoleShell.prompt() + raw) >= (process.stdout.columns || 80)) {
+        process.stdout.write(`\r\x1b[2K${modeTag()}${prompt}${sanitizeTerm(raw)}`);
+      }
       process.stdout.write("\n");
       commit();
       if (!t) {
@@ -2046,6 +2216,7 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
           }
           if (res.restart) {
             applyRestart(ctx.flags, res.restart);
+            conversation.clear();
             process.stdout.write(theme.dim("session restarted — context cleared.\n"));
           }
           if (res.modelSwitch) {
@@ -2137,6 +2308,21 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
         return;
       }
       const k = decodeKey(seq, ctx.cfg.lfSubmits);
+      if (k.kind === "cycle-mode") {
+        const mode = approvals.cycleMode();
+        if (busy) process.stdout.write(theme.dim(`\n· approvals: ${mode} (${APPROVAL_MODE_HELP[mode]})\n`));
+        repaint();
+        return;
+      }
+      if (k.kind === "clipboard-paste") {
+        void readClipboard().then((text) => {
+          if (closed) return;
+          if (text) { picker = null; pickerSuppressed = true; buf.paste(text); }
+          else process.stdout.write("\n" + theme.dim(clipboardHint()) + "\n");
+          repaint();
+        });
+        return;
+      }
       if (k.kind === "history-search") {
         if (busy || viewerOpen || (process.stdout.rows ?? 24) < 2) return;
         if (historySearch) historySearch = olderHistoryMatch(historySearch);
@@ -2388,7 +2574,10 @@ export async function repl(ctx: AppContext, skillOpts: TurnSkillOptions = {}): P
     // decoded as two replacement chars.
     const decoder = new StringDecoder("utf8");
     const onData = (chunk: Buffer): void => {
-      if (terminalOwnsInput || approvalOwnsInput) return;
+      if (terminalOwnsInput) return;
+      // The question declines itself on Ctrl+C; the turn behind it stops too.
+      if (approvalOwnsInput) { if (questionOpen && chunk.includes(3)) onCtrlC(); return; }
+      if (Date.now() < ignoreEnterUntil && chunk.length === 1 && chunk[0] === 13) { ignoreEnterUntil = 0; return; }
       if (setupOwnsInput) { if (chunk.includes(3)) slashAbort?.abort(); return; }
       let data = carry + decoder.write(chunk);
       carry = "";
@@ -2480,6 +2669,7 @@ export async function replLines(ctx: AppContext, skillOpts: TurnSkillOptions = {
           if (!result.ok) process.stdout.write(`Switch blocked: ${result.reason}.\n`);
           else {
             applyModelTarget(ctx, result.target);
+            skillOpts.conversation?.clear();
             process.stdout.write(command === "continue"
               ? `Continuing with ${result.target.label}; reviewed brief queued for the next turn.\n`
               : `Starting fresh with ${result.target.label}.\n`);
@@ -2527,6 +2717,7 @@ export async function replLines(ctx: AppContext, skillOpts: TurnSkillOptions = {
         if (res.exit) break;
         if (res.restart) {
           applyRestart(ctx.flags, res.restart);
+          skillOpts.conversation?.clear();
           process.stdout.write(theme.dim("session restarted — context cleared.\n\n"));
         }
         if (res.modelSwitch) {
